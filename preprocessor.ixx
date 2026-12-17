@@ -154,6 +154,7 @@ public:
     }
     // Split at the LAST top-level occurrence of a single-char operator
     // (rightmost split => left-associative evaluation through recursion).
+    // Avoids splitting '||' or '&&' when looking for bitwise '|' or '&'.
     static bool eval_split1(std::string_view s, char op,
                             std::string_view& lhs, std::string_view& rhs) {
         int depth = 0;
@@ -162,6 +163,9 @@ public:
             if (c == ')') ++depth;
             else if (c == '(') { if (--depth < 0) return false; }
             else if (c == op && depth == 0) {
+                if ((op == '|' || op == '&') &&
+                    ((i > 0 && s[i - 1] == op) || (i + 1 < s.size() && s[i + 1] == op)))
+                    continue;
                 lhs = s.substr(0, i);
                 rhs = s.substr(i + 1);
                 eval_trim(lhs);
@@ -229,22 +233,16 @@ public:
         std::string_view lhs, rhs;
         if (eval_split2(s, '<', '<', lhs, rhs)) {
             uint64_t a = 0, b = 0;
-            return eval_shift_val(lhs, a) && eval_primary_val(rhs, b) && ((out = a << b), true);
+            return eval_shift_val(lhs, a) && eval_addsub(rhs, b) && ((out = a << b), true);
         }
         if (eval_split2(s, '>', '>', lhs, rhs)) {
             uint64_t a = 0, b = 0;
-            return eval_shift_val(lhs, a) && eval_primary_val(rhs, b) && ((out = a >> b), true);
+            return eval_shift_val(lhs, a) && eval_addsub(rhs, b) && ((out = a >> b), true);
         }
         return eval_addsub(s, out);
     }
-    // Binary +/- binds tighter than << >> and looser than unary — C
-    // precedence: ED_BASE+439L, FILE_DEVICE_NETWORK+N, 0x10-1. Without
-    // this level every additive constant failed eval and was silently
-    // dropped by materialize_int_consts (the | ^ & << >> chains resolved
-    // fine, so the gap only showed on expression-valued defines).
-    // Split at the LAST top-level +/- (left-associative via recursion);
-    // reject a split whose lhs ENDS with an operator ('1+-2', 'A<<-1')
-    // so the sign stays unary and the digit path sees the whole atom.
+    // Binary +/- binds tighter than << >> and looser than * / % — C
+    // precedence: ED_BASE+439L, FILE_DEVICE_NETWORK+N, 0x10-1.
     bool eval_addsub(std::string_view s, uint64_t& out) const {
         int depth = 0;
         for (size_t i = s.size(); i-- > 0;) {
@@ -268,13 +266,36 @@ public:
                 eval_trim(rhs);
                 if (lhs.empty() || rhs.empty()) continue;
                 uint64_t a = 0, b = 0;
-                if (eval_addsub(lhs, a) && eval_primary_val(rhs, b)) {
+                if (eval_addsub(lhs, a) && eval_muldiv(rhs, b)) {
                     out = (c == '+') ? a + b : a - b;
                     return true;
                 }
-                // a failed split here is not decisive (e.g. an earlier
-                // textual '-' inside an identifier is impossible, but a
-                // nested cast may split differently) — keep scanning
+                return false;
+            }
+        }
+        return eval_muldiv(s, out);
+    }
+    // Binary * / % binds tighter than +/- and looser than unary.
+    bool eval_muldiv(std::string_view s, uint64_t& out) const {
+        int depth = 0;
+        for (size_t i = s.size(); i-- > 0;) {
+            char c = s[i];
+            if (c == ')') { ++depth; continue; }
+            if (c == '(') { if (--depth < 0) return false; continue; }
+            if ((c == '*' || c == '/' || c == '%') && depth == 0 && i > 0) {
+                auto lhs = s.substr(0, i);
+                auto rhs = s.substr(i + 1);
+                eval_trim(lhs);
+                eval_trim(rhs);
+                if (lhs.empty() || rhs.empty()) continue;
+                uint64_t a = 0, b = 0;
+                if (eval_muldiv(lhs, a) && eval_primary_val(rhs, b)) {
+                    if (c == '*') { out = a * b; return true; }
+                    if (b == 0) return false;
+                    out = (c == '/') ? (a / b) : (a % b);
+                    return true;
+                }
+                return false;
             }
         }
         return eval_primary_val(s, out);
@@ -305,24 +326,31 @@ public:
         // non-unwrapping cast chain like ( HKEY ) (0x1) never sets the flag,
         // so the cast-strip below still runs for it.)
         if (unwrapped) return eval_or(s, out);
-        // Strip a leading type cast — "(HKEY)" / "( HKEY )" / "(ULONG_PTR)"
-        // — when a value follows: evaluate that inner value instead.
+        // Strip a leading type cast — "(HKEY)", "(unsigned long)", "(void *)",
+        // "(const char *)" — when a value follows: evaluate that inner value instead.
         if (s.size() > 2 && s.front() == '(') {
             size_t i = 1;
-            while (i < s.size() && (unsigned char)s[i] <= ' ') ++i;
-            size_t id_start = i;
-            while (i < s.size() && (std::isalnum((unsigned char)s[i]) || s[i] == '_')) ++i;
-            if (i > id_start) {
-                while (i < s.size() && (unsigned char)s[i] <= ' ') ++i;
-                if (i < s.size() && s[i] == ')') {
-                    auto rest = s.substr(i + 1);
-                    eval_trim(rest);
-                    if (!rest.empty() && (rest.front() == '(' || rest.front() == '-' ||
-                                          rest.front() == '+' || rest.front() == '~' ||
-                                          std::isalnum((unsigned char)rest.front()) ||
-                                          rest.front() == '_'))
-                        return eval_or(rest, out);
+            bool ok_cast = true;
+            bool saw_ident = false;
+            while (i < s.size() && s[i] != ')') {
+                char ch = s[i];
+                if ((unsigned char)ch <= ' ' || ch == '*') { ++i; continue; }
+                if (std::isalpha((unsigned char)ch) || ch == '_') {
+                    saw_ident = true;
+                    while (i < s.size() && (std::isalnum((unsigned char)s[i]) || s[i] == '_')) ++i;
+                    continue;
                 }
+                ok_cast = false;
+                break;
+            }
+            if (ok_cast && saw_ident && i < s.size() && s[i] == ')') {
+                auto rest = s.substr(i + 1);
+                eval_trim(rest);
+                if (!rest.empty() && (rest.front() == '(' || rest.front() == '-' ||
+                                      rest.front() == '+' || rest.front() == '~' ||
+                                      std::isalnum((unsigned char)rest.front()) ||
+                                      rest.front() == '_'))
+                    return eval_or(rest, out);
             }
         }
         // Unary minus / plus / complement.
@@ -330,14 +358,32 @@ public:
             char op = s.front();
             uint64_t v = 0;
             if (!eval_primary_val(s.substr(1), v)) return false;
-            out = (op == '-') ? (uint64_t)(0u - v) : (op == '~') ? (uint64_t)~v : v;
+            out = (op == '-') ? (uint64_t)(0ull - v) : (op == '~') ? (uint64_t)~v : v;
             return true;
         }
         if (std::isdigit((unsigned char)s.front())) {
             // strtoull, not strtoul: 64-bit literals (PACKAGE_VERSION
-            // UINT64 values) must survive intact; unsigned long is 32-bit
-            // on Windows and overflowed to garbage.
-            out = (uint64_t)std::strtoull(std::string(s).c_str(), nullptr, 0);
+            // UINT64 values) must survive intact. Validate the suffix via
+            // endptr so floats (3.14f) or non-integers (1.2.3) are rejected
+            // instead of silently truncating to 3 or 1.
+            std::string tmp(s);
+            char* end = nullptr;
+            uint64_t val = (uint64_t)std::strtoull(tmp.c_str(), &end, 0);
+            if (!end || end == tmp.c_str()) return false;
+            std::string_view suf(end);
+            // Accept standard C/C++ and MSVC integer suffixes:
+            // u/U, l/L, ll/LL, ul/UL, lu/LU, ull/ULL, llu/LLU, i8/i16/i32/i64, ui8/ui16/ui32/ui64
+            auto valid_int_suffix = [](std::string_view sf) -> bool {
+                if (sf.empty()) return true;
+                std::string low(sf);
+                for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+                return low == "u" || low == "l" || low == "ul" || low == "lu" ||
+                       low == "ll" || low == "ull" || low == "llu" ||
+                       low == "i8" || low == "ui8" || low == "i16" || low == "ui16" ||
+                       low == "i32" || low == "ui32" || low == "i64" || low == "ui64";
+            };
+            if (!valid_int_suffix(suf)) return false;
+            out = val;
             return true;
         }
         // Function-like macro invocation: `NAME(arg, ...)`. The SDK builds
@@ -379,7 +425,7 @@ public:
                             eval_trim(arg);
                             body = replace_word(std::move(body), it->second.params[p], arg);
                         }
-                        return eval_or(body, out);
+                        return eval_macro_int(body, out);
                     }
                 }
             }
@@ -532,8 +578,12 @@ private:
                 ++p;
             }
         }
-        if (p < s.size() && s[p] == 'U') ++p;
-        if (p < s.size() && s[p] == 'L') ++p;
+        // Skip integer literal suffixes: u/U, l/L, ll/LL, ull/ULL, i64/ui64, etc.
+        while (p < s.size() && (s[p] == 'u' || s[p] == 'U' || s[p] == 'l' || s[p] == 'L')) ++p;
+        if (p + 2 < s.size() && (s[p] == 'i' || s[p] == 'I') && std::isdigit((unsigned char)s[p + 1])) {
+            ++p;
+            while (p < s.size() && std::isdigit((unsigned char)s[p])) ++p;
+        }
         return neg ? -val : val;
     }
 
@@ -1158,7 +1208,7 @@ private:
         }
 
         // __drv_allocatesMem, __drv_freesMem — SAL driver
-        if (id.substr(0, 5) == "__drv_") {
+        if (id.starts_with("__drv_")) {
             skip_parens(s, p);
             return 0;
         }
@@ -1381,21 +1431,23 @@ private:
         }
 
         // Known keyword constants
-        if (id == "TRUE") return 1;
+        if (id == "TRUE" || id == "true") return 1;
         if (id == "FALSE" || id == "false") return 0;
         if (id == "NULL" || id == "nullptr" || id == "__null") return 0;
-        if (id == "__cplusplus") return is_defined(id) ? 1 : 0;
 
-        // Look up define — if it has a numeric value, use it
+        // Look up define — recursively evaluate its value expression so
+        // macro-to-macro chains (#define _WIN32_WINNT WINVER) and
+        // parenthesized values ((0x0A00)) evaluate to their true numeric value.
         if (is_defined(id)) {
             auto val_str = get_define(id);
             if (!val_str.empty()) {
-                // Try to parse as number
-                if (val_str.size() > 2 && val_str[0] == '0' && (val_str[1] == 'x' || val_str[1] == 'X')) {
-                    try { return std::stoll(val_str, nullptr, 16); } catch (...) {}
+                thread_local int if_eval_depth = 0;
+                if (if_eval_depth < 32 && val_str != id) {
+                    struct guard_t { int& d; ~guard_t() { --d; } } g{ if_eval_depth };
+                    ++if_eval_depth;
+                    size_t sub_p = 0;
+                    return eval_ternary(val_str, sub_p);
                 }
-                try { return std::stoll(val_str); } catch (...) {}
-                // If it's a string define, check if non-empty = 1
                 return 1;
             }
             return 1; // Defined but no value = truthy
@@ -1549,29 +1601,34 @@ public:
         set_define("_WIN64");
         set_define("_M_AMD64");
 
-        // Windows version — set high to enable ALL APIs
+        // Windows version — set to Windows 11 24H2 (SDK 26100) to enable ALL APIs
         set_define("WINVER", "0x0A00");
         set_define("_WIN32_WINNT", "0x0A00");
-        set_define("NTDDI_VERSION", "0x0A000000");
+        set_define("NTDDI_VERSION", "0x0A000010");
         set_define("_WIN32_IE", "0x0A00");
-        set_define("NTDDI_WS10", "1");
-        set_define("NTDDI_WIN10", "1");
-        set_define("NTDDI_WIN10_RS1", "1");
-        set_define("NTDDI_WIN10_RS2", "1");
-        set_define("NTDDI_WIN10_RS3", "1");
-        set_define("NTDDI_WIN10_RS4", "1");
-        set_define("NTDDI_WIN10_RS5", "1");
-        set_define("NTDDI_WIN10_19H1", "1");
-        set_define("NTDDI_WIN10_VB", "1");
-        set_define("NTDDI_WIN10_MN", "1");
-        set_define("NTDDI_WIN10_FE", "1");
-        set_define("NTDDI_WIN10_CO", "1");
-        set_define("NTDDI_WIN10_NI", "1");
-        set_define("NTDDI_WIN10_AI", "1");
+        // Real sdkddkver.h NTDDI_* hex values (setting them all to "1" broke
+        // version comparisons and constant evaluations referencing NTDDI_*).
+        set_define("NTDDI_WIN10",       "0x0A000000");
+        set_define("NTDDI_WIN10_TH2",   "0x0A000001");
+        set_define("NTDDI_WIN10_RS1",   "0x0A000002");
+        set_define("NTDDI_WIN10_RS2",   "0x0A000003");
+        set_define("NTDDI_WIN10_RS3",   "0x0A000004");
+        set_define("NTDDI_WIN10_RS4",   "0x0A000005");
+        set_define("NTDDI_WIN10_RS5",   "0x0A000006");
+        set_define("NTDDI_WIN10_19H1",  "0x0A000007");
+        set_define("NTDDI_WIN10_VB",    "0x0A000008");
+        set_define("NTDDI_WIN10_MN",    "0x0A000009");
+        set_define("NTDDI_WIN10_FE",    "0x0A00000A");
+        set_define("NTDDI_WIN10_CO",    "0x0A00000B");
+        set_define("NTDDI_WIN10_NI",    "0x0A00000C");
+        set_define("NTDDI_WIN10_CU",    "0x0A00000D");
+        set_define("NTDDI_WIN11_ZN",    "0x0A00000E");
+        set_define("NTDDI_WIN11_GA",    "0x0A00000F");
+        set_define("NTDDI_WIN11_GE",    "0x0A000010");
 
-        // WINAPI family — enable ALL partitions
-        set_define("WINAPI_FAMILY", "1");
-        set_define("WINAPI_FAMILY_DESKTOP_APP", "1");
+        // WINAPI family — enable ALL partitions (values match winapifamily.h)
+        set_define("WINAPI_FAMILY_DESKTOP_APP", "100");
+        set_define("WINAPI_FAMILY", "100");
         set_define("WINAPI_PARTITION_DESKTOP", "1");
         set_define("WINAPI_PARTITION_APP", "1");
         set_define("WINAPI_PARTITION_SYSTEM", "1");
@@ -1586,7 +1643,7 @@ public:
         set_define("__cplusplus", "202302L");
         set_define("_CPPRTTI");
         set_define("_CPPUNWIND");
-        set_define("_MSC_VER", "1900");
+        set_define("_MSC_VER", "1940");
         set_define("_WIN32");
         // rpc.h defines this unconditionally in real builds. Per-header parse
         // isolation means rpcdce.h never sees that #define, so it fell into
@@ -1740,25 +1797,15 @@ public:
 
         // MSVC extensions
         set_define("_MSC_EXTENSIONS");
-        set_define("_MSC_FULL_VER", "190000000");
+        set_define("_MSC_FULL_VER", "194000000");
         set_define("_MSC_BUILD", "1");
         set_define("_MSVC", "1");
-        set_define("_M_CEE", "0");
-        // NOTE: _M_CEE_PURE must stay UNDEFINED. Real MSVC only defines it
-        // under /clr:pure (never for native builds), and SDK headers gate
-        // native-only APIs with `#ifndef _M_CEE_PURE` (e.g. GetLastError in
-        // errhandlingapi.h). `#ifndef` tests definedness, not value, so a
-        // "0" define hides those declarations.
-        set_define("_M_CEE_safe", "0");
-        set_define("_M_ARX", "0");
-        set_define("_M_PPC", "0");
-        set_define("_M_IA64", "0");
-        set_define("_M_MIPS", "0");
-        set_define("_M_SH4", "0");
-        set_define("_M_ALPHA", "0");
+        // NOTE: _M_CEE, _M_CEE_PURE, _M_CEE_SAFE, _M_IA64, _M_PPC, _M_MIPS,
+        // _M_SH4, _M_ALPHA must stay UNDEFINED on native x64 builds — `#ifdef`
+        // tests definedness, not value, so defining them as "0" activated
+        // IA64/PPC/MIPS/Alpha/CLR-only header branches!
         set_define("_M_IX86_FP", "2");
 
-        set_define("_CHAR_UNSIGNED");
         set_define("__unaligned", "");
         set_define("__pragma(x)", "");
         set_define("__annotation(x)", "");
@@ -1876,20 +1923,6 @@ public:
         set_define("MIDL_INTERFACE(x)", "struct");
 
         // SDK subsystem defines
-        set_define("APISetsPresent", "1");
-        set_define("API_SET_LIMITER", "1");
-        set_define("API_SET_NAME", "api-ms-win");
-        set_define("_APISET_LIB_VERSION", "0x0201");
-        set_define("PC_URLZONESCHEME", "1");
-        set_define("_INC_MAC", "1");
-        set_define("__cplusplus_cli", "200406L");
-        set_define("__crt_initialized", "1");
-        set_define("_VCRT_BUILD", "1");
-        set_define("_CORECRT_BUILD", "1");
-        set_define("VBOX_WITH_PUBLIC_EHAPI", "1");
-        set_define("__vboxdebug__", "1");
-        set_define("VBOX_WITH_ELF", "1");
-        set_define("VBOX_WITH_GDB_SYMS", "1");
         set_define("UNICODE", "1");
         set_define("_UNICODE", "1");
     }

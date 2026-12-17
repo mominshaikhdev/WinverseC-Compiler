@@ -245,12 +245,6 @@ private:
         if (name == "In_opt")                return SalKind::InOpt;
         if (name == "Out_opt")               return SalKind::OutOpt;
         if (name == "Inout_opt")             return SalKind::InOutOpt;
-        if (name == "In_reads" || name == "In_reads_" || name.starts_with("In_reads_"))
-            return SalKind::InReads;
-        if (name == "Out_writes" || name == "Out_writes_" || name.starts_with("Out_writes_"))
-            return SalKind::OutWrites;
-        if (name == "Inout_updates" || name.starts_with("Inout_updates_"))
-            return SalKind::InOutUpdates;
         if (name == "In_reads_z" || name.starts_with("In_reads_z"))
             return SalKind::InReadsZ;
         if (name == "Out_writes_z" || name.starts_with("Out_writes_z"))
@@ -265,6 +259,12 @@ private:
             return SalKind::InReadsBytes;
         if (name.starts_with("Inout_updates_bytes"))
             return SalKind::InOutUpdatesBytes;
+        if (name == "In_reads" || name == "In_reads_" || name.starts_with("In_reads_"))
+            return SalKind::InReads;
+        if (name == "Out_writes" || name == "Out_writes_" || name.starts_with("Out_writes_"))
+            return SalKind::OutWrites;
+        if (name == "Inout_updates" || name.starts_with("Inout_updates_"))
+            return SalKind::InOutUpdates;
         if (name == "Ret_maybenull")         return SalKind::RetMaybenull;
         if (name == "Success")               return SalKind::Success;
         if (name.starts_with("Post_writable_byte_size"))

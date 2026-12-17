@@ -689,6 +689,30 @@ private:
                 for (int i = 0; i < 8; ++i) blob.push_back((val >> (i * 8)) & 0xFF);
                 break;
             }
+            case ET::R4: {
+                float fval = std::get<float>(v.v);
+                uint32_t bits = 0;
+                std::memcpy(&bits, &fval, 4);
+                for (int i = 0; i < 4; ++i) blob.push_back((bits >> (i * 8)) & 0xFF);
+                break;
+            }
+            case ET::R8: {
+                double dval = std::get<double>(v.v);
+                uint64_t bits = 0;
+                std::memcpy(&bits, &dval, 8);
+                for (int i = 0; i < 8; ++i) blob.push_back((bits >> (i * 8)) & 0xFF);
+                break;
+            }
+            case ET::String: {
+                // ECMA-335 II.22.9: Constant string blob is UTF-16LE bytes (no NUL).
+                auto const& s = std::get<std::u16string>(v.v);
+                blob.reserve(s.size() * 2);
+                for (char16_t ch : s) {
+                    blob.push_back(uint8_t(ch & 0xFF));
+                    blob.push_back(uint8_t((ch >> 8) & 0xFF));
+                }
+                break;
+            }
             case ET::Bool: blob.push_back(std::get<bool>(v.v) ? 1 : 0); break;
             default: break;
         }
@@ -709,7 +733,7 @@ private:
             else if (item.def.kind == Kind::Struct || item.def.kind == Kind::Union) { extends_tag = 0x01; extends_row = ensure_typeref("System", "ValueType"); }
             else if (item.def.kind == Kind::Delegate) { extends_tag = 0x01; extends_row = ensure_typeref("System", "MulticastDelegate"); }
             else if (item.def.kind == Kind::Iface) { extends_tag = 0x01; extends_row = ensure_typeref("System", "Object"); }
-            else if (item.def.kind == Kind::Class) { extends_tag = 0x01; extends_row = ensure_typeref("System", "Object"); }
+            else if (item.def.kind == Kind::Class || item.def.kind == Kind::Const) { extends_tag = 0x01; extends_row = ensure_typeref("System", "Object"); }
             else { extends_tag = 0x01; extends_row = 0x00; }
 
             // COM interfaces carry the Interface flag (0x20) so standard

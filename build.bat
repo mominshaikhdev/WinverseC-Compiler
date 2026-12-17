@@ -21,7 +21,7 @@ if /I "%~1"=="Clean" goto :clean
 rem  Locate vcvarsall.bat by scanning all drives
 set "VCVARS="
 for %%s in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
-    for %%v in (Community Professional Enterprise) do (
+    for %%v in (Community Professional Enterprise BuildTools) do (
         set "VP=%%s:\Program Files\Microsoft Visual Studio\18\%%v\VC\Auxiliary\Build\vcvarsall.bat"
         if exist "!VP!" set "VCVARS=!VP!"& goto :found_vc
         set "VP=%%s:\Program Files (x86)\Microsoft Visual Studio\18\%%v\VC\Auxiliary\Build\vcvarsall.bat"

@@ -2,6 +2,60 @@
 
 A high-performance Win32, Driver API, and Windows App SDK (WASDK) Flat-C API metadata compiler, implemented in C++23 modules using MSVC. Produces ECMA-335 `.winmd` files directly from Windows SDK C/C++ headers with complete semantic attribution, enabling precise language projections from any target language. `-include_wasdk` (or `-include_wasdk exp` for the experimental channel) additionally ingests the WASDK NuGet packages' Flat-C headers and import libraries into `Windows.Win32.AppSDK.*`.
 
+## Table of Contents
+
+1. [Overview](#overview)
+2. [Motivation](#motivation)
+   - [Microsoft win32metadata](#microsoft-win32metadata)
+   - [windows-rs metadata crate](#windows-rs-metadata-crate)
+   - [Microsoft wdkmetadata](#microsoft-wdkmetadata)
+   - [Verified Repository Statistics](#verified-repository-statistics)
+3. [Winverse Compiler Architecture](#winverse-compiler-architecture)
+   - [Pipeline Overview](#pipeline-overview)
+   - [DLL, Import Library & API-Set Resolution](#dll-import-library--api-set-resolution)
+   - [Constants & Macro Projections](#constants--macro-projections)
+4. [Comparative Analysis](#comparative-analysis)
+5. [Example: Win32 Function Projection](#example-win32-function-projection)
+   - [Pseudocode: What Each Language Projection Generates](#pseudocode-what-each-language-projection-generates)
+     - [C# / CsWin32](#c--cswin32)
+     - [Rust / windows-rs](#rust--windows-rs)
+     - [C++23 Modules / CppWinC](#c23-modules--cppwinc)
+     - [TypeScript / TSWinC](#typescript--tswinc)
+     - [Python / PyWinC](#python--pywinc)
+   - [Combined Win32 + WDK Examples](#combined-win32--wdk-examples)
+     - [C++ — Combined Win32 + WDK (CppWinC)](#c--combined-win32--wdk-cppwinc)
+     - [Rust — Combined Win32 + WDK (windows-rs)](#rust--combined-win32--wdk-windows-rs)
+     - [Python — Combined Win32 + WDK (PyWinC)](#python--combined-win32--wdk-pywinc)
+6. [Building](#building)
+7. [Usage](#usage)
+   - [Win32 Only](#win32-only)
+   - [Win32 + WDK (Combined)](#win32--wdk-combined)
+   - [WDK Only](#wdk-only)
+   - [Windows App SDK Headers (-include_wasdk)](#windows-app-sdk-headers--include_wasdk)
+   - [Extra Header Directories (-include_dir)](#extra-header-directories--include_dir)
+   - [Coverage Report](#coverage-report)
+   - [All Flags](#all-flags)
+8. [Custom Attributes Reference](#custom-attributes-reference)
+   - [Handle Attributes](#handle-attributes)
+   - [Buffer Attributes](#buffer-attributes)
+   - [Calling Convention Attributes](#calling-convention-attributes)
+   - [COM Attributes](#com-attributes)
+   - [IOCTL Attributes](#ioctl-attributes)
+   - [Enum Attributes](#enum-attributes)
+   - [Architecture Attributes](#architecture-attributes)
+   - [String Attributes](#string-attributes)
+   - [Error Attributes](#error-attributes)
+   - [Callback Attributes](#callback-attributes)
+   - [Struct Attributes](#struct-attributes)
+   - [Namespace Attributes](#namespace-attributes)
+   - [Import Attributes](#import-attributes)
+   - [Deprecation Attributes](#deprecation-attributes)
+   - [Type Attributes](#type-attributes)
+   - [Driver Attributes](#driver-attributes)
+   - [Miscellaneous Attributes](#miscellaneous-attributes)
+   - [Projection Owner Guidance](#projection-owner-guidance)
+9. [License](#license)
+
 ## Overview
 
 Winverse Compiler parses the Windows SDK (version 26100 and later), including user-mode, kernel-mode, and shared headers, and produces a single `.winmd` binary conforming to the ECMA-335 metadata standard. The output includes every Win32 function, struct, enum, constant, callback, COM interface, and driver API — each annotated with custom attributes that capture semantics invisible to standard metadata formats: handle ownership, buffer relationships, IOCTL codes, calling conventions, import library mappings, and more.
@@ -76,6 +130,8 @@ The official Microsoft project (github.com/microsoft/wdkmetadata) produces `Wind
 | **Total source lines** | 23,171 `.cs` | 6,304 `metadata/src/` `.rs` | 0 `.cs` |
 
 ## Winverse Compiler Architecture
+
+### Pipeline Overview
 
 Winverse Compiler employs a five-layer pipeline where each layer operates on a progressively enriched intermediate representation:
 
@@ -159,6 +215,26 @@ Winverse Compiler employs a five-layer pipeline where each layer operates on a p
   +------------------------------------------------------------------------+
 ```
 
+### DLL, Import Library & API-Set Resolution
+
+Every Win32 and WDK function's `DllImport` / `ImportLibrary` attribution is resolved deterministically without scraping raw strings:
+
+- **COFF Archive & `IMPORT_OBJECT_HEADER` Scanner (`main.cpp`)**: Parses `!<arch>\n` import libraries across SDK `um/`, `ucrt/`, and `km/` trees, reading `IMPORT_OBJECT_HEADER` (`Sig1 == 0x0000`, `Sig2 == 0xFFFF`) records and extracting only `IMPORT_OBJECT_CODE` (type 0) exports (with x86 prefix/undecorate handling and legacy long-format fallback). Debug CRT libraries (`ucrtd.lib`, `libucrtd.lib`, `msvcrtd.lib`, `vcruntimed.lib`, `msvcprtd.lib`) are skipped automatically.
+- **3-Tier SDK `.lib` Priority**:
+  - **Tier 0 (Canonical Core)**: `kernel32.lib`, `user32.lib`, `gdi32.lib`, `advapi32.lib`, `ws2_32.lib`, `shell32.lib`, `ole32.lib`, `oleaut32.lib`, `psapi.lib`, `ucrt.lib`, `runtimeobject.lib`, `ntoskrnl.lib`, `ndis.lib`, `fltmgr.lib`, `storport.lib`, `wdfldr.lib`, etc.
+  - **Tier 1 (Standalone Domain Libs)**: Standard per-component import libraries (`crypt32.lib`, `shlwapi.lib`, `mfplat.lib`, `evr.lib`, `d2d1.lib`, `dnsapi.lib`, etc.).
+  - **Tier 2 (Umbrella / Headless / API-Set / Downlevel)**: `onecore*.lib`, `mincore*.lib`, `windowsapp*.lib`, `windowscoreheadless*.lib`, `nanocore*.lib`, `vertdll.lib`, `*_apiset.*`, `*_downlevel.*`, `api-ms-win-*`, `ext-ms-win-*`. Core and standalone libraries always win; genuine API-set-only exports (e.g., `CreateFileFromAppW`, `EncodeRemotePointer`, `GetCommPorts`, `RoIsApiContractPresent`) fall through cleanly to `onecore.lib` / `runtimeobject.lib`.
+- **PE-Verified Built-in `dll_map_` (`enrich.ixx`)**: Every entry in the built-in Win32 DLL table (1,822 entries) is verified against actual `C:\Windows\System32` PE export tables — zero duplicate, conflicting, inline-only, or fabricated DLL mappings.
+- **WDK Kernel-Mode Isolation (`driver.ixx`)**: `DriverEnricher` is strictly gated to kernel-mode / WDK / WDF items (`Windows.Wdk.*`, `Windows.Win32.Kernel*`, `\km\`, `\wdf\`) so user-mode Win32 APIs (`Se*`, `Po*`, `Ex*`, `Io*`, `Cm*`, `Nt*`) are never hijacked to `ntoskrnl.exe`. Real `km/` `.lib` scan results take priority over prefix heuristics, and kernel drivers map to their true `.sys` binaries (`wdfldr.sys`, `ndis.sys`, `storport.sys`, `fltMgr.sys`, `ntoskrnl.exe`).
+
+### Constants & Macro Projections
+
+- **Numeric `#define` Constants (`enrich.ixx`, `preprocessor.ixx`)**: Evaluates cross-header `#define` chains, arithmetic/bitwise/shift expressions (`| ^ & << >> + - * / %`), multi-token and pointer casts (`(unsigned long)`, `(void *)`), helper `_`-prefixed macros, and constants built through function-like macros (`E_FAIL = _HRESULT_TYPEDEF_(...)`, `IOCTL_* = CTL_CODE(...)`). Negative 32-bit signed values (`GWL_STYLE = -16`, `SOCKET_ERROR = -1`) emit as `ET::I4` rather than unsigned 64-bit, and 64-bit values emit as `ET::U8`.
+- **Enum Initializer Expressions (`parser.ixx`)**: Evaluates enum member expressions (`(1 << 4)`, `A | B`, `~0`, casts, FourCC char literals, macros, and prior enumerators in the same enum).
+- **String `#define` Constants (`enrich.ixx`, `emit.ixx`)**: Materializes string macros (`"..."`, `L"..."`, `TEXT("...")`, `_T("...")`) as `Kind::Const` items with `ET::String` (UTF-16LE) `Constant` blobs and `ConstantAttribute`.
+- **Floating-Point `#define` Constants (`enrich.ixx`, `emit.ixx`)**: Preserves float/double literals (e.g., `3.14f`, `1.0`) without integer truncation, emitting `Kind::Const` items with `ET::R4` / `ET::R8` `Constant` blobs and `ConstantAttribute`.
+- **Function-Like `#define` Macros (`enrich.ixx`, `parser.ixx`, `emit.ixx`)**: Materializes public expression-valued function-like macros (`SUCCEEDED`, `FAILED`, `RGB`, `MAKELONG`, `LOWORD`, `HIWORD`, `CTL_CODE`, `CONTAINING_RECORD`, etc.) as `Kind::Const` items with `MacroAttribute` + `ConstantAttribute` and an `ET::String` `Constant` blob storing `"(param1, param2) => body"` (with trailing comments stripped).
+
 ## Comparative Analysis
 
 | Dimension | Microsoft win32metadata | windows-rs metadata | Microsoft wdkmetadata | Winverse Compiler |
@@ -169,7 +245,9 @@ Winverse Compiler employs a five-layer pipeline where each layer operates on a p
 | **Configuration overhead** | 191,762 lines across 372+ files | N/A | 2,756 lines (1 `.rsp` file) | ~200-line namespace mapping |
 | **Partition management** | 647 hand-maintained subdirectories | N/A | IdlHeaders: 5,374 `.h` (flat) | Automatic by header |
 | **Metadata generation** | Yes, via C# intermediary | No — reads existing `.winmd` only | Yes, via WinmdGenerator | Yes, direct from C/C++ headers |
-| **Driver API support** | Partial (kernel-mode headers) | None | Partial (experimental) | Full — DriverType (KMDF/UMDF/WDM) + WdfObject + DriverDispatch + IrpMajorFunction (from materialized `IRP_MJ_*`) + NoThrow + SAL buffer/string semantics + bogus-macro-row cleanup |
+| **Driver API support** | Partial (kernel-mode headers) | None | Partial (experimental) | Full — DriverType (KMDF/UMDF/WDM) + WdfObject + DriverDispatch + IrpMajorFunction (from materialized `IRP_MJ_*`) + NoThrow + SAL buffer/string semantics + kernel-gated `.sys`/`.lib` resolution (`wdfldr.sys`, `ndis.sys`, `storport.sys`, `fltMgr.sys`) |
+| **Constants & Macros** | Numeric `#define`s only; no function-like macros | Read-only consumer | Numeric `#define`s only | Full — signed/unsigned 32/64-bit numeric `#define`s, string (`ET::String`) & float/double (`ET::R4`/`ET::R8`) `#define`s, enum expressions, and function-like macros (`MacroAttribute`) |
+| **DLL / Import Lib Mapping** | 26,808-line manual `libMappings.rsp` | Consumes existing `.winmd` | Inherits manual config | Automated COFF `IMPORT_OBJECT_HEADER` 3-tier SDK `.lib` scanner (Core -> Standalone -> Umbrella/API-Set) + 1,822 PE-verified `System32` DLL mappings |
 | **Handle taxonomy** | `autoTypes.json` (2,984 lines, manual) | None | None — inherits from win32metadata | 6 kinds detected (File, Event, Thread, Process, Registry, Service) |
 | **Buffer semantics** | Partial SAL propagation | None | None | SAL -> BufferSemanticsAttribute + StringNullAttribute emitted from `_In_`/`_Out_`/`_Inout_`/`_In_reads_`/`_Out_writes_`/`_Null_terminated_` annotations |
 | **IOCTL metadata** | None — raw integers only | None | None — raw integers only | IoctlCodeAttribute + IoctlBufferingAttribute emitted from IOCTL_* enum constant decoding |
@@ -382,7 +460,7 @@ restored = LongToHandle(value)
 
 ## Building
 
-Requires Visual Studio 2026 (version 18 or later) with the C++ desktop workload and Windows SDK 10.0.26100.0.
+Requires Visual Studio 2026 (version 18 or later — Community, Professional, Enterprise, or BuildTools) with the C++ desktop workload and Windows SDK 10.0.26100.0.
 
 ```batch
 build.bat              :: Debug build    -> build\Debug\winversec.exe
@@ -593,7 +671,7 @@ Winverse Compiler defines 64 custom attribute types (in `attributes.ixx`) that c
 | `IoctlCodeAttribute` | **Emitted** | `uint DeviceType, uint Function, uint Method, uint Access` | Generate IOCTL constants from `CTL_CODE` |
 | `IoctlBufferingAttribute` | **Emitted** | `uint Method` | Generate buffer marshaling based on method |
 
-> **Note:** IOCTL expansion covers both sources. `#define IOCTL_X CTL_CODE(...)` values are evaluated by the preprocessor, recorded by the parser, then materialized as single-member enums by `materialize_ioctl_consts` (`enrich.ixx`); enum-resident `IOCTL_*`/`FSCTL_*` members are decoded in `detect_ioctl_constants` at enrichment time — device type (`>> 16`), function code (`>> 2 & 0xFFF`), buffering method (`>> 14 & 3`), and access (`& 3`) — each emitting `IoctlCodeAttribute` + `IoctlBufferingAttribute`.
+> **Note:** IOCTL expansion covers both sources. `#define IOCTL_X CTL_CODE(...)` values are evaluated by the preprocessor, recorded by the parser, then materialized as single-member enums by `materialize_ioctl_consts` (`enrich.ixx`); enum-resident `IOCTL_*`/`FSCTL_*` members are decoded in `detect_ioctl_constants` at enrichment time — device type (`>> 16`), function code (`>> 2 & 0xFFF`), buffering method (`& 3`), and access (`>> 14 & 3`) — each emitting `IoctlCodeAttribute` + `IoctlBufferingAttribute`.
 
 ### Enum Attributes
 
@@ -682,7 +760,8 @@ Winverse Compiler defines 64 custom attribute types (in `attributes.ixx`) that c
 | `TypeForwardAttribute` | **Emitted** | `string Target` | Generate type forwarding |
 | `PrimitiveTypeAttribute` | **Emitted** | `uint Type` | Generate primitive type mappings |
 | `GuidAttribute` | **Emitted** | `Guid Value` | Generate GUID constants |
-| `ConstantAttribute` | **Emitted** | -- | Generate constant values |
+| `ConstantAttribute` | **Emitted** | -- | Generate numeric, string (`ET::String`), and float/double (`ET::R4`/`ET::R8`) constant values |
+| `MacroAttribute` | **Emitted** | -- | Tag materialized function-like `#define` macros (`"(params) => body"` `ET::String` `Constant` blob) for projection as `constexpr` helpers or metadata constants |
 
 ### Driver Attributes
 

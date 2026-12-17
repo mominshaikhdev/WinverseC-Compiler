@@ -56,6 +56,7 @@ private:
     void materialize_ioctl_consts();
     void materialize_irp_mj_consts();
     void materialize_int_consts();
+    void materialize_func_macros();
     void init_callback_names();
     std::set<std::string, std::less<>> callback_names_;
     void enrich_type(Item& item);
@@ -151,6 +152,7 @@ inline void Enricher::materialize_int_consts()
     // name wins, matching the first-wins emission below) and evaluate every
     // raw value against it.
     Preprocessor evalpp(st);
+    evalpp.init_standard_defines();
     std::set<std::string, std::less<>> defined;
     for (auto const& ic : st.int_consts)
         if (!ic.value_text.empty() && defined.insert(ic.name).second) {
@@ -174,8 +176,94 @@ inline void Enricher::materialize_int_consts()
             if (!fm.name.empty() && fseen.insert(fm.name).second)
                 evalpp.set_function_macro(fm.name, fm.params, fm.value_text);
     }
+    // Helper: parse a C string literal ("...", L"...", TEXT("..."), _T("..."))
+    // into UTF-16 for ECMA-335 ET::String constant emission.
+    auto parse_string_const = [](std::string_view raw, std::u16string& out) -> bool {
+        auto trim_sv = [](std::string_view& s) {
+            while (!s.empty() && (unsigned char)s.front() <= ' ') s.remove_prefix(1);
+            while (!s.empty() && (unsigned char)s.back() <= ' ') s.remove_suffix(1);
+        };
+        trim_sv(raw);
+        while (raw.size() >= 2 && raw.front() == '(' && raw.back() == ')') {
+            raw.remove_prefix(1); raw.remove_suffix(1); trim_sv(raw);
+        }
+        // Unwrap TEXT("...") / _T("...") / __TEXT("...") / OLESTR("...")
+        for (std::string_view wrap : { "TEXT(", "_T(", "__TEXT(", "OLESTR(", "LPTSTR(" }) {
+            if (raw.starts_with(wrap) && raw.back() == ')') {
+                raw = raw.substr(wrap.size(), raw.size() - wrap.size() - 1);
+                trim_sv(raw);
+                break;
+            }
+        }
+        if (raw.starts_with("L\"") || raw.starts_with("u\"") || raw.starts_with("U\""))
+            raw.remove_prefix(1);
+        else if (raw.starts_with("u8\""))
+            raw.remove_prefix(2);
+        if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"') return false;
+        out.clear();
+        size_t i = 0;
+        while (i < raw.size()) {
+            while (i < raw.size() && (unsigned char)raw[i] <= ' ') ++i;
+            if (i < raw.size() && (raw[i] == 'L' || raw[i] == 'u' || raw[i] == 'U') &&
+                i + 1 < raw.size() && raw[i + 1] == '"') ++i;
+            if (i >= raw.size() || raw[i] != '"') return false;
+            ++i; // skip opening '"'
+            bool closed = false;
+            while (i < raw.size()) {
+                char c = raw[i++];
+                if (c == '"') { closed = true; break; }
+                if (c == '\\' && i < raw.size()) {
+                    char e = raw[i++];
+                    switch (e) {
+                        case 'n': out.push_back(u'\n'); break;
+                        case 'r': out.push_back(u'\r'); break;
+                        case 't': out.push_back(u'\t'); break;
+                        case '0': out.push_back(u'\0'); break;
+                        case '\\': out.push_back(u'\\'); break;
+                        case '"': out.push_back(u'"'); break;
+                        case '\'': out.push_back(u'\''); break;
+                        default: out.push_back(static_cast<char16_t>((unsigned char)e)); break;
+                    }
+                } else {
+                    out.push_back(static_cast<char16_t>((unsigned char)c));
+                }
+            }
+            if (!closed) return false;
+            while (i < raw.size() && (unsigned char)raw[i] <= ' ') ++i;
+        }
+        return true;
+    };
+    // Helper: parse a floating-point literal (e.g. 0.25f, (3.14159), -1.0f)
+    auto parse_float_const = [](std::string_view raw, double& out, bool& is_f32) -> bool {
+        auto trim_sv = [](std::string_view& s) {
+            while (!s.empty() && (unsigned char)s.front() <= ' ') s.remove_prefix(1);
+            while (!s.empty() && (unsigned char)s.back() <= ' ') s.remove_suffix(1);
+        };
+        trim_sv(raw);
+        while (raw.size() >= 2 && raw.front() == '(' && raw.back() == ')') {
+            raw.remove_prefix(1); raw.remove_suffix(1); trim_sv(raw);
+        }
+        if (raw.empty()) return false;
+        // Must contain '.' or exponent to be a float literal (not a bare int)
+        if (raw.find('.') == std::string_view::npos &&
+            raw.find('e') == std::string_view::npos &&
+            raw.find('E') == std::string_view::npos)
+            return false;
+        // Reject hex literals with 'e'/'E' digits (0x1E)
+        if (raw.starts_with("0x") || raw.starts_with("0X") ||
+            raw.starts_with("-0x") || raw.starts_with("-0X"))
+            return false;
+        std::string tmp(raw);
+        char* end = nullptr;
+        double v = std::strtod(tmp.c_str(), &end);
+        if (!end || end == tmp.c_str()) return false;
+        std::string_view suf(end);
+        if (suf == "f" || suf == "F") { is_f32 = true; out = v; return true; }
+        if (suf.empty() || suf == "l" || suf == "L") { is_f32 = false; out = v; return true; }
+        return false;
+    };
     std::set<std::string, std::less<>> seen;
-    size_t materialized = 0;
+    size_t materialized = 0, str_materialized = 0, flt_materialized = 0;
     size_t n_ns_empty = 0, n_dup = 0, n_reserved = 0, n_evalfail = 0;
     for (auto const& ic : st.int_consts)
     {
@@ -184,6 +272,57 @@ inline void Enricher::materialize_int_consts()
         if (reserved.contains(ic.name)) { ++n_reserved; continue; }
         uint64_t cval = 0;
         if (!evalpp.eval_macro_int(ic.value_text, cval)) {
+            // Try string constant ("...", L"...", TEXT("..."))
+            std::u16string sval16;
+            if (parse_string_const(ic.value_text, sval16)) {
+                TDef td;
+                td.kind = Kind::Const;
+                td.ns = ic.ns;
+                td.name = ic.name;
+                td.attr = TA::Pub;
+                td.source_header = ic.header;
+                FDef f;
+                f.name = ic.name;
+                f.attr = FA::Pub | FA::Static | FA::Literal | FA::HasDef;
+                f.type = ET::String;
+                f.def.type = ET::String;
+                f.def.v = std::move(sval16);
+                td.fields.push_back(std::move(f));
+                td.attributes.push_back(attr::make_constant());
+                st.items.push_back({ std::move(td), Ar::All, ic.header });
+                st.nss.insert(ic.ns);
+                ++str_materialized;
+                continue;
+            }
+            // Try floating-point constant (0.25f, 3.14159, ...)
+            double dval = 0.0;
+            bool is_f32 = false;
+            if (parse_float_const(ic.value_text, dval, is_f32)) {
+                TDef td;
+                td.kind = Kind::Const;
+                td.ns = ic.ns;
+                td.name = ic.name;
+                td.attr = TA::Pub;
+                td.source_header = ic.header;
+                FDef f;
+                f.name = ic.name;
+                f.attr = FA::Pub | FA::Static | FA::Literal | FA::HasDef;
+                if (is_f32) {
+                    f.type = ET::R4;
+                    f.def.type = ET::R4;
+                    f.def.v = static_cast<float>(dval);
+                } else {
+                    f.type = ET::R8;
+                    f.def.type = ET::R8;
+                    f.def.v = dval;
+                }
+                td.fields.push_back(std::move(f));
+                td.attributes.push_back(attr::make_constant());
+                st.items.push_back({ std::move(td), Ar::All, ic.header });
+                st.nss.insert(ic.ns);
+                ++flt_materialized;
+                continue;
+            }
             ++n_evalfail;
             if (st.verbose)
                 std::fprintf(stderr, "[int_consts] eval-fail %s = '%.90s'\n",
@@ -199,12 +338,26 @@ inline void Enricher::materialize_int_consts()
         FDef f;
         f.name = ic.name;
         f.attr = FA::Pub | FA::Literal | FA::InitOnly;
-        // Width follows the evaluated value: <= 32 bits stays U4 (the
-        // common case); anything wider - WINDOWSAPPSDK_RUNTIME_VERSION_UINT64
-        // (0x0002000500040000) and whatever a future header defines - emits
-        // U8. The value always comes from the scanned header, never from
-        // winversec source, so new constants need no compiler recompile.
-        if (cval <= 0xFFFFFFFFull) {
+        // Width and signedness follow the evaluated value:
+        //  - Negative 32-bit signed values (e.g. GWL_STYLE = (-16),
+        //    SOCKET_ERROR = (-1)) emit as I4 unless the expression casts to a
+        //    pointer/handle/64-bit type (INVALID_HANDLE_VALUE, HWND_TOPMOST).
+        //  - Non-negative <= 32-bit values emit as U4.
+        //  - Wider 64-bit values (WINDOWSAPPSDK_RUNTIME_VERSION_UINT64, etc.)
+        //    emit as U8.
+        int64_t sval = static_cast<int64_t>(cval);
+        bool looks_ptr_or_64 =
+            ic.value_text.find("HANDLE") != std::string::npos ||
+            ic.value_text.find("HWND")   != std::string::npos ||
+            ic.value_text.find("HKEY")   != std::string::npos ||
+            ic.value_text.find("_PTR")   != std::string::npos ||
+            ic.value_text.find("PVOID")  != std::string::npos ||
+            ic.value_text.find("64")     != std::string::npos;
+        if (sval < 0 && sval >= INT32_MIN && !looks_ptr_or_64) {
+            f.type = ET::I4;
+            f.def.type = ET::I4;
+            f.def.v = static_cast<int32_t>(sval);
+        } else if (cval <= 0xFFFFFFFFull) {
             f.type = ET::U4;
             f.def.type = ET::U4;
             f.def.v = (uint32_t)cval;
@@ -219,8 +372,73 @@ inline void Enricher::materialize_int_consts()
         ++materialized;
     }
     if (st.verbose)
-        std::fprintf(stderr, "[int_consts] materialized=%zu dropped: ns_empty=%zu dup=%zu reserved=%zu eval_fail=%zu\n",
-                     materialized, n_ns_empty, n_dup, n_reserved, n_evalfail);
+        std::fprintf(stderr, "[int_consts] materialized=%zu (str=%zu, flt=%zu) dropped: ns_empty=%zu dup=%zu reserved=%zu eval_fail=%zu\n",
+                     materialized, str_materialized, flt_materialized, n_ns_empty, n_dup, n_reserved, n_evalfail);
+}
+
+// Materialize public expression-valued function-like macros (SUCCEEDED, FAILED,
+// RGB, MAKELONG, MAKEWORD, LOWORD, HIWORD, LOBYTE, HIBYTE, CONTAINING_RECORD,
+// FIELD_OFFSET, HRESULT_FROM_WIN32, CTL_CODE, ...) as Kind::Const metadata
+// items carrying their parameter list and body expression as a UTF-16 Constant
+// string "(p1, p2) => body". Any name already claimed by a type/function/const
+// is skipped so macros never collide with real ABI symbols.
+inline void Enricher::materialize_func_macros()
+{
+    std::set<std::string, std::less<>> reserved;
+    for (auto const& item : st.items)
+        if (!item.def.name.empty()) reserved.insert(item.def.name);
+
+    std::set<std::string, std::less<>> seen;
+    size_t emitted = 0;
+    for (auto const& fm : st.func_macros)
+    {
+        if (fm.name.empty() || fm.ns.empty() || fm.value_text.empty()) continue;
+        if (fm.name[0] == '_') continue;
+        if (!seen.insert(fm.name).second) continue;
+        if (reserved.contains(fm.name)) continue;
+        // Skip statement/block macros (do { ... } while(0), { ... }, #pragma, etc.)
+        if (fm.value_text.find('{') != std::string::npos ||
+            fm.value_text.find(';') != std::string::npos ||
+            fm.value_text.find('#') != std::string::npos)
+            continue;
+
+        std::string def_str = "(";
+        for (size_t i = 0; i < fm.params.size(); ++i) {
+            if (i > 0) def_str += ", ";
+            def_str += fm.params[i];
+        }
+        def_str += ") => ";
+        def_str += fm.value_text;
+
+        std::u16string u16;
+        u16.reserve(def_str.size());
+        for (unsigned char ch : def_str) u16.push_back(static_cast<char16_t>(ch));
+
+        TDef td;
+        td.kind = Kind::Const;
+        td.ns = fm.ns;
+        td.name = fm.name;
+        td.attr = TA::Pub;
+        td.source_header = fm.header;
+        FDef f;
+        f.name = fm.name;
+        f.attr = FA::Pub | FA::Static | FA::Literal | FA::HasDef;
+        f.type = ET::String;
+        f.def.type = ET::String;
+        f.def.v = std::move(u16);
+        td.fields.push_back(std::move(f));
+        Attribute ma;
+        ma.ns = "Winverse.Attributes";
+        ma.name = "Macro";
+        td.attributes.push_back(std::move(ma));
+        td.attributes.push_back(attr::make_constant());
+        st.items.push_back({ std::move(td), Ar::All, fm.header });
+        st.nss.insert(fm.ns);
+        ++emitted;
+    }
+    if (st.verbose)
+        std::fprintf(stderr, "[func_macros] materialized=%zu (from %zu recorded)\n",
+                     emitted, st.func_macros.size());
 }
 
 // Callback typedef names (Kind::Delegate / is_callback). A param typed
@@ -242,6 +460,7 @@ inline void Enricher::run()
     materialize_ioctl_consts();
     materialize_irp_mj_consts();
     materialize_int_consts();
+    materialize_func_macros();
     for (auto& item : st.items)
     {
         enrich_type(item);
@@ -257,6 +476,7 @@ inline void Enricher::run_parallel(size_t num_threads)
     materialize_ioctl_consts();
     materialize_irp_mj_consts();
     materialize_int_consts();
+    materialize_func_macros();
     if (st.items.empty() || num_threads <= 1)
     {
         run();
@@ -488,17 +708,13 @@ inline void Enricher::init_dll_map()
         dll_map_["TransactNamedPipe"] = "kernel32.dll";
         dll_map_["CreateNamedPipeW"] = "kernel32.dll";
         dll_map_["CreateNamedPipeA"] = "kernel32.dll";
-        dll_map_["ImpersonateNamedPipeClient"] = "kernel32.dll";
+        dll_map_["ImpersonateNamedPipeClient"] = "advapi32.dll";
         dll_map_["InitializeCriticalSection"] = "kernel32.dll";
         dll_map_["InitializeCriticalSectionAndSpinCount"] = "kernel32.dll";
         dll_map_["EnterCriticalSection"] = "kernel32.dll";
         dll_map_["LeaveCriticalSection"] = "kernel32.dll";
         dll_map_["TryEnterCriticalSection"] = "kernel32.dll";
         dll_map_["DeleteCriticalSection"] = "kernel32.dll";
-        dll_map_["InterlockedIncrement"] = "kernel32.dll";
-        dll_map_["InterlockedDecrement"] = "kernel32.dll";
-        dll_map_["InterlockedExchange"] = "kernel32.dll";
-        dll_map_["InterlockedCompareExchange"] = "kernel32.dll";
         dll_map_["HeapCreate"] = "kernel32.dll";
         dll_map_["HeapDestroy"] = "kernel32.dll";
         dll_map_["HeapAlloc"] = "kernel32.dll";
@@ -646,7 +862,6 @@ inline void Enricher::init_dll_map()
         dll_map_["GetParent"] = "user32.dll";
         dll_map_["SetParent"] = "user32.dll";
         dll_map_["GetTopWindow"] = "user32.dll";
-        dll_map_["GetNextWindow"] = "user32.dll";
         dll_map_["GetWindow"] = "user32.dll";
         dll_map_["GetWindowThreadProcessId"] = "user32.dll";
         dll_map_["IsWindowUnicode"] = "user32.dll";
@@ -667,7 +882,6 @@ inline void Enricher::init_dll_map()
         dll_map_["SetCapture"] = "user32.dll";
         dll_map_["ReleaseCapture"] = "user32.dll";
         dll_map_["GetCapture"] = "user32.dll";
-        dll_map_["SetMirrorRgn"] = "user32.dll";
         dll_map_["ClipCursor"] = "user32.dll";
         dll_map_["GetClipCursor"] = "user32.dll";
         dll_map_["GetCursorPos"] = "user32.dll";
@@ -681,8 +895,8 @@ inline void Enricher::init_dll_map()
         dll_map_["GetDCEx"] = "user32.dll";
         dll_map_["LockWindowUpdate"] = "user32.dll";
         dll_map_["RedrawWindow"] = "user32.dll";
-        dll_map_["SetBrushOrgEx"] = "user32.dll";
-        dll_map_["GetBrushOrgEx"] = "user32.dll";
+        dll_map_["SetBrushOrgEx"] = "gdi32.dll";
+        dll_map_["GetBrushOrgEx"] = "gdi32.dll";
         dll_map_["FillRect"] = "user32.dll";
         dll_map_["FrameRect"] = "user32.dll";
         dll_map_["InvertRect"] = "user32.dll";
@@ -696,13 +910,10 @@ inline void Enricher::init_dll_map()
         dll_map_["ScrollWindow"] = "user32.dll";
         dll_map_["ScrollWindowEx"] = "user32.dll";
         dll_map_["ScrollDC"] = "user32.dll";
-        dll_map_["LineScroll"] = "user32.dll";
         dll_map_["GetScrollInfo"] = "user32.dll";
         dll_map_["SetScrollInfo"] = "user32.dll";
         dll_map_["EnableScrollBar"] = "user32.dll";
         dll_map_["ShowScrollBar"] = "user32.dll";
-        dll_map_["GetScrollBarRange"] = "user32.dll";
-        dll_map_["SetScrollBarRange"] = "user32.dll";
         dll_map_["SystemParametersInfoW"] = "user32.dll";
         dll_map_["SystemParametersInfoForDpi"] = "user32.dll";
         dll_map_["GetDpiForWindow"] = "user32.dll";
@@ -710,7 +921,7 @@ inline void Enricher::init_dll_map()
         dll_map_["GetSystemDpiForProcess"] = "user32.dll";
         dll_map_["SetProcessDpiAwareness"] = "shcore.dll";
         dll_map_["SetProcessDPIAware"] = "user32.dll";
-        dll_map_["IsProcessDpiAware"] = "user32.dll";
+        dll_map_["IsProcessDPIAware"] = "user32.dll";
         dll_map_["GetWindowDpiAwarenessContext"] = "user32.dll";
         dll_map_["SetProcessDpiAwarenessContext"] = "user32.dll";
         dll_map_["GetAwarenessFromDpiAwarenessContext"] = "user32.dll";
@@ -719,8 +930,6 @@ inline void Enricher::init_dll_map()
         dll_map_["SetThreadDpiAwarenessContext"] = "user32.dll";
         dll_map_["GetDialogDpiChangeBehavior"] = "user32.dll";
         dll_map_["SetDialogDpiChangeBehavior"] = "user32.dll";
-        dll_map_["GetChildDpiChangeBehavior"] = "user32.dll";
-        dll_map_["SetChildDpiChangeBehavior"] = "user32.dll";
         dll_map_["CreateSolidBrush"] = "gdi32.dll";
         dll_map_["CreatePen"] = "gdi32.dll";
         dll_map_["CreateFontIndirectW"] = "gdi32.dll";
@@ -819,7 +1028,6 @@ inline void Enricher::init_dll_map()
         dll_map_["GetPixel"] = "gdi32.dll";
         dll_map_["SetPixel"] = "gdi32.dll";
         dll_map_["SetPixelV"] = "gdi32.dll";
-        dll_map_["FloodFillSymmetric"] = "gdi32.dll";
         dll_map_["ExtFloodFill"] = "gdi32.dll";
         dll_map_["GetRegionData"] = "gdi32.dll";
         dll_map_["ExtCreateRegion"] = "gdi32.dll";
@@ -881,7 +1089,7 @@ inline void Enricher::init_dll_map()
         dll_map_["DeleteAce"] = "advapi32.dll";
         dll_map_["AddAccessAllowedAce"] = "advapi32.dll";
         dll_map_["AddAccessDeniedAce"] = "advapi32.dll";
-        dll_map_["InitializeSecurityDescriptorW"] = "advapi32.dll";
+        dll_map_["InitializeSecurityDescriptor"] = "advapi32.dll";
         dll_map_["SetSecurityDescriptorDacl"] = "advapi32.dll";
         dll_map_["GetSecurityDescriptorDacl"] = "advapi32.dll";
         dll_map_["SetFileSecurityW"] = "advapi32.dll";
@@ -902,8 +1110,8 @@ inline void Enricher::init_dll_map()
         dll_map_["SHGetMalloc"] = "shell32.dll";
         dll_map_["SHCreateItemFromParsingName"] = "shell32.dll";
         dll_map_["SHCreateShellItemArrayFromDataObject"] = "shell32.dll";
-        dll_map_["SHCreateMemStream"] = "shell32.dll";
-        dll_map_["SHCreateStreamOnFileEx"] = "shell32.dll";
+        dll_map_["SHCreateMemStream"] = "shlwapi.dll";
+        dll_map_["SHCreateStreamOnFileEx"] = "shlwapi.dll";
         dll_map_["SHCreateShellItem"] = "shell32.dll";
         dll_map_["WSAStartup"] = "ws2_32.dll";
         dll_map_["WSACleanup"] = "ws2_32.dll";
@@ -1036,7 +1244,6 @@ inline void Enricher::init_dll_map()
         dll_map_["BCryptDestroySecret"] = "bcrypt.dll";
         dll_map_["BCryptHash"] = "bcrypt.dll";
         dll_map_["BCryptImportKeyPair"] = "bcrypt.dll";
-        dll_map_["BCryptDestroyKeyPair"] = "bcrypt.dll";
         dll_map_["NCryptOpenStorageProvider"] = "ncrypt.dll";
         dll_map_["NCryptCreatePersistedKey"] = "ncrypt.dll";
         dll_map_["NCryptFinalizeKey"] = "ncrypt.dll";
@@ -1049,7 +1256,6 @@ inline void Enricher::init_dll_map()
         dll_map_["NCryptEnumAlgorithms"] = "ncrypt.dll";
         dll_map_["NCryptEnumKeys"] = "ncrypt.dll";
         dll_map_["NCryptOpenKey"] = "ncrypt.dll";
-        dll_map_["NCryptCopyKey"] = "ncrypt.dll";
         dll_map_["NCryptIsKeyHandle"] = "ncrypt.dll";
         dll_map_["NCryptTranslateHandle"] = "ncrypt.dll";
         dll_map_["NCryptNotifyChangeKey"] = "ncrypt.dll";
@@ -1057,7 +1263,6 @@ inline void Enricher::init_dll_map()
         dll_map_["NCryptVerifySignature"] = "ncrypt.dll";
         dll_map_["NCryptSecretAgreement"] = "ncrypt.dll";
         dll_map_["NCryptDeriveKey"] = "ncrypt.dll";
-        dll_map_["NCryptFreeSecret"] = "ncrypt.dll";
         dll_map_["SetupDiGetClassDevsA"] = "setupapi.dll";
         dll_map_["SetupDiGetClassDevsW"] = "setupapi.dll";
         dll_map_["SetupDiEnumDeviceInfo"] = "setupapi.dll";
@@ -1076,7 +1281,6 @@ inline void Enricher::init_dll_map()
         dll_map_["GetTcpTable"] = "iphlpapi.dll";
         dll_map_["GetUdpTable"] = "iphlpapi.dll";
         dll_map_["NotifyIpInterfaceChange"] = "iphlpapi.dll";
-        dll_map_["CancelMibChangeNotifyAddress"] = "iphlpapi.dll";
         dll_map_["DnsQuery_A"] = "dnsapi.dll";
         dll_map_["DnsQuery_W"] = "dnsapi.dll";
         dll_map_["DnsFree"] = "dnsapi.dll";
@@ -1150,8 +1354,6 @@ inline void Enricher::init_dll_map()
         dll_map_["GetDiskFreeSpaceExW"] = "kernel32.dll";
         dll_map_["GetDiskFreeSpaceExA"] = "kernel32.dll";
         dll_map_["HeapWalk"] = "kernel32.dll";
-        dll_map_["EncodeRemotePointer"] = "kernel32.dll";
-        dll_map_["DecodeRemotePointer"] = "kernel32.dll";
         dll_map_["SetFileIoOverlappedRange"] = "kernel32.dll";
         dll_map_["RegisterWaitForSingleObject"] = "kernel32.dll";
         dll_map_["UnregisterWait"] = "kernel32.dll";
@@ -1246,7 +1448,6 @@ inline void Enricher::init_dll_map()
         dll_map_["D3D12GetDebugInterface"] = "d3d12.dll";
         dll_map_["D3D12EnableExperimentalFeatures"] = "d3d12.dll";
         dll_map_["D3D12CreateDevice"] = "d3d12.dll";
-        dll_map_["D3D12GetRemainingStaticCoefficientsPrecision"] = "d3d12.dll";
         dll_map_["CreateDXGIFactory"] = "dxgi.dll";
         dll_map_["CreateDXGIFactory1"] = "dxgi.dll";
         dll_map_["CreateDXGIFactory2"] = "dxgi.dll";
@@ -1254,12 +1455,10 @@ inline void Enricher::init_dll_map()
         dll_map_["DXGIDeclareAdapterRemovalSupport"] = "dxgi.dll";
         dll_map_["D2D1CreateFactory"] = "d2d1.dll";
         dll_map_["D2D1CreateDevice"] = "d2d1.dll";
-        dll_map_["D2D1MakeRotateTransform"] = "d2d1.dll";
-        dll_map_["D2D1MakeSkewTransform"] = "d2d1.dll";
-        dll_map_["D2D1MakeMatrixTransform"] = "d2d1.dll";
+        dll_map_["D2D1MakeRotateMatrix"] = "d2d1.dll";
+        dll_map_["D2D1MakeSkewMatrix"] = "d2d1.dll";
         dll_map_["D2D1ConvertColorSpace"] = "d2d1.dll";
         dll_map_["DWriteCreateFactory"] = "dwrite.dll";
-        dll_map_["DWriteCreateRenderParams"] = "dwrite.dll";
         dll_map_["MFStartup"] = "mfplat.dll";
         dll_map_["MFShutdown"] = "mfplat.dll";
         dll_map_["MFCreateMediaType"] = "mfplat.dll";
@@ -1267,7 +1466,6 @@ inline void Enricher::init_dll_map()
         dll_map_["MFCreateSample"] = "mfplat.dll";
         dll_map_["MFCreateEventQueue"] = "mfplat.dll";
         dll_map_["MFTEnumEx"] = "mfplat.dll";
-        dll_map_["MFCreateTransformActivatorClassFactory"] = "mfplat.dll";
         dll_map_["InitCommonControlsEx"] = "comctl32.dll";
         dll_map_["InitCommonControls"] = "comctl32.dll";
         dll_map_["ImageList_Create"] = "comctl32.dll";
@@ -1322,9 +1520,7 @@ inline void Enricher::init_dll_map()
         dll_map_["PathSkipRootW"] = "shlwapi.dll";
         dll_map_["PathSkipRootA"] = "shlwapi.dll";
         dll_map_["StrCmpW"] = "shlwapi.dll";
-        dll_map_["StrCmpA"] = "shlwapi.dll";
         dll_map_["StrCmpIW"] = "shlwapi.dll";
-        dll_map_["StrCmpIA"] = "shlwapi.dll";
         dll_map_["StrCmpNW"] = "shlwapi.dll";
         dll_map_["StrCmpNA"] = "shlwapi.dll";
         dll_map_["StrCmpNIW"] = "shlwapi.dll";
@@ -1334,23 +1530,17 @@ inline void Enricher::init_dll_map()
         dll_map_["StrStrIW"] = "shlwapi.dll";
         dll_map_["StrStrIA"] = "shlwapi.dll";
         dll_map_["StrStrNW"] = "shlwapi.dll";
-        dll_map_["StrStrNA"] = "shlwapi.dll";
         dll_map_["StrStrNIW"] = "shlwapi.dll";
-        dll_map_["StrStrNIA"] = "shlwapi.dll";
-        dll_map_["StrCchW"] = "shlwapi.dll";
-        dll_map_["StrCchA"] = "shlwapi.dll";
         dll_map_["StrCatW"] = "shlwapi.dll";
-        dll_map_["StrCatA"] = "shlwapi.dll";
         dll_map_["UrlCombineW"] = "shlwapi.dll";
         dll_map_["UrlCombineA"] = "shlwapi.dll";
         dll_map_["UrlCanonicalizeW"] = "shlwapi.dll";
         dll_map_["UrlCanonicalizeA"] = "shlwapi.dll";
         dll_map_["UrlIsW"] = "shlwapi.dll";
         dll_map_["UrlIsA"] = "shlwapi.dll";
-        dll_map_["PropVariantClear"] = "propsys.dll";
+        dll_map_["PropVariantClear"] = "ole32.dll";
         dll_map_["PSPropertyBag_ReadStr"] = "propsys.dll";
         dll_map_["PSPropertyBag_WriteStr"] = "propsys.dll";
-        dll_map_["SHCreatePropertyBagOnMemory"] = "propsys.dll";
         dll_map_["PSFormatForDisplay"] = "propsys.dll";
         dll_map_["RpcStringBindingComposeA"] = "rpcrt4.dll";
         dll_map_["RpcStringBindingComposeW"] = "rpcrt4.dll";
@@ -1362,7 +1552,6 @@ inline void Enricher::init_dll_map()
         dll_map_["RpcBindingFromStringBindingA"] = "rpcrt4.dll";
         dll_map_["RpcBindingFromStringBindingW"] = "rpcrt4.dll";
         dll_map_["RpcEpResolveBinding"] = "rpcrt4.dll";
-        dll_map_["RpcMgmtInqServerSocketA"] = "rpcrt4.dll";
         dll_map_["UuidCreate"] = "rpcrt4.dll";
         dll_map_["UuidCreateSequential"] = "rpcrt4.dll";
         dll_map_["UuidToStringA"] = "rpcrt4.dll";
@@ -1374,16 +1563,12 @@ inline void Enricher::init_dll_map()
         dll_map_["UuidIsNil"] = "rpcrt4.dll";
         dll_map_["GetUserNameExA"] = "secur32.dll";
         dll_map_["GetUserNameExW"] = "secur32.dll";
-        dll_map_["LookupAccountSidLocalA"] = "secur32.dll";
-        dll_map_["LookupAccountSidLocalW"] = "secur32.dll";
         dll_map_["GetComputerObjectNameA"] = "secur32.dll";
         dll_map_["GetComputerObjectNameW"] = "secur32.dll";
         dll_map_["CreateEnvironmentBlock"] = "userenv.dll";
         dll_map_["DestroyEnvironmentBlock"] = "userenv.dll";
         dll_map_["ExpandEnvironmentStringsForUserA"] = "userenv.dll";
         dll_map_["ExpandEnvironmentStringsForUserW"] = "userenv.dll";
-        dll_map_["GetProfileDirectoryA"] = "userenv.dll";
-        dll_map_["GetProfileDirectoryW"] = "userenv.dll";
         dll_map_["GetUserProfileDirectoryA"] = "userenv.dll";
         dll_map_["GetUserProfileDirectoryW"] = "userenv.dll";
         dll_map_["WNetOpenEnumW"] = "mpr.dll";
@@ -1410,18 +1595,16 @@ inline void Enricher::init_dll_map()
         dll_map_["waveInGetNumDevs"] = "winmm.dll";
         dll_map_["joyGetPosEx"] = "winmm.dll";
         dll_map_["joyGetNumDevs"] = "winmm.dll";
-        dll_map_["CreateFile2"] = "kernelbase.dll";
-        dll_map_["CreateFileFromAppW"] = "kernelbase.dll";
-        dll_map_["CreateFileFromAppA"] = "kernelbase.dll";
-        dll_map_["CreateEventExW"] = "kernelbase.dll";
-        dll_map_["CreateEventExA"] = "kernelbase.dll";
+        dll_map_["CreateFile2"] = "kernel32.dll";
+        dll_map_["CreateEventExW"] = "kernel32.dll";
+        dll_map_["CreateEventExA"] = "kernel32.dll";
         dll_map_["CreateFileMappingFromApp"] = "kernelbase.dll";
         dll_map_["GetFileInformationByHandleEx"] = "kernel32.dll";
         dll_map_["SetFileInformationByHandle"] = "kernel32.dll";
         dll_map_["DeviceIoControl"] = "kernel32.dll";
         dll_map_["WinVerifyTrustEx"] = "wintrust.dll";
         dll_map_["WinVerifyTrust"] = "wintrust.dll";
-        dll_map_["CryptQueryObject"] = "wintrust.dll";
+        dll_map_["CryptQueryObject"] = "crypt32.dll";
         dll_map_["CM_Get_Device_ID_ListW"] = "cfgmgr32.dll";
         dll_map_["CM_Get_Device_ID_ListA"] = "cfgmgr32.dll";
         dll_map_["CM_Locate_DevNodeW"] = "cfgmgr32.dll";
@@ -1438,7 +1621,8 @@ inline void Enricher::init_dll_map()
         dll_map_["CM_Get_Device_Interface_ListA"] = "cfgmgr32.dll";
         dll_map_["CM_Register_Notification"] = "cfgmgr32.dll";
         dll_map_["DnsQueryEx"] = "dnsapi.dll";
-        dll_map_["DnsAcquireContextHandle"] = "dnsapi.dll";
+        dll_map_["DnsAcquireContextHandle_A"] = "dnsapi.dll";
+        dll_map_["DnsAcquireContextHandle_W"] = "dnsapi.dll";
         dll_map_["DnsReleaseContextHandle"] = "dnsapi.dll";
         dll_map_["GetIpNetTable2"] = "iphlpapi.dll";
         dll_map_["GetTcpTable2"] = "iphlpapi.dll";
@@ -1460,12 +1644,10 @@ inline void Enricher::init_dll_map()
         dll_map_["CM_Set_DevNode_Registry_PropertyA"] = "cfgmgr32.dll";
         dll_map_["CM_Disable_DevNode"] = "cfgmgr32.dll";
         dll_map_["CM_Enable_DevNode"] = "cfgmgr32.dll";
-        dll_map_["CM_Scan_DevNode_Tree"] = "cfgmgr32.dll";
         dll_map_["Direct3DCreate9"] = "d3d9.dll";
         dll_map_["Direct3DCreate9Ex"] = "d3d9.dll";
-        dll_map_["AVEncLibInit"] = "msvproc.dll";
         dll_map_["MFCreateVideoRenderer"] = "mf.dll";
-        dll_map_["MFCreateVideoPresenter"] = "mf.dll";
+        dll_map_["MFCreateVideoPresenter"] = "evr.dll";
         dll_map_["MFCreateMediaSession"] = "mf.dll";
         dll_map_["MFCreatePMPMediaSession"] = "mf.dll";
         dll_map_["GetDesktopWindow"] = "user32.dll";
@@ -1583,7 +1765,7 @@ inline void Enricher::init_dll_map()
         dll_map_["GetTextExtentExPointW"] = "gdi32.dll";
         dll_map_["TextOutA"] = "gdi32.dll";
         dll_map_["ExtTextOutA"] = "gdi32.dll";
-        dll_map_["TabbedTextOutA"] = "gdi32.dll";
+        dll_map_["TabbedTextOutA"] = "user32.dll";
         dll_map_["DrawTextA"] = "user32.dll";
         dll_map_["DrawTextExA"] = "user32.dll";
         dll_map_["DrawEdge"] = "user32.dll";
@@ -1615,7 +1797,6 @@ inline void Enricher::init_dll_map()
         dll_map_["GetCharABCWidthsW"] = "gdi32.dll";
         dll_map_["GetGlyphOutlineA"] = "gdi32.dll";
         dll_map_["CreateFontPackage"] = "fontsub.dll";
-        dll_map_["MergeFontFile"] = "fontsub.dll";
         dll_map_["RtlCopyUnicodeString"] = "ntdll.dll";
         dll_map_["RtlCompareUnicodeString"] = "ntdll.dll";
         dll_map_["RtlEqualUnicodeString"] = "ntdll.dll";
@@ -1718,15 +1899,9 @@ inline void Enricher::init_dll_map()
         dll_map_["StrChrW"] = "shlwapi.dll";
         dll_map_["StrRChrA"] = "shlwapi.dll";
         dll_map_["StrRChrW"] = "shlwapi.dll";
-        dll_map_["StrLen"] = "shlwapi.dll";
-        dll_map_["StrCpyA"] = "shlwapi.dll";
         dll_map_["StrCpyW"] = "shlwapi.dll";
-        dll_map_["StrCatNA"] = "shlwapi.dll";
-        dll_map_["StrCatNW"] = "shlwapi.dll";
         dll_map_["PathFindExtensionA"] = "shlwapi.dll";
         dll_map_["PathFindExtensionW"] = "shlwapi.dll";
-        dll_map_["PathFindSiblingA"] = "shlwapi.dll";
-        dll_map_["PathFindSiblingW"] = "shlwapi.dll";
         dll_map_["PathIsSameRootA"] = "shlwapi.dll";
         dll_map_["PathIsSameRootW"] = "shlwapi.dll";
         dll_map_["PathIsUNCServerA"] = "shlwapi.dll";
@@ -1740,13 +1915,9 @@ inline void Enricher::init_dll_map()
         dll_map_["GetIpStatistics"] = "iphlpapi.dll";
         dll_map_["GetIcmpStatistics"] = "iphlpapi.dll";
         dll_map_["GetNetworkParams"] = "iphlpapi.dll";
-        dll_map_["GetDhcpServerAddress"] = "iphlpapi.dll";
-        dll_map_["GetIpNetEntry"] = "iphlpapi.dll";
         dll_map_["SetIpNetEntry"] = "iphlpapi.dll";
         dll_map_["DeleteIpNetEntry"] = "iphlpapi.dll";
         dll_map_["FlushIpNetTable"] = "iphlpapi.dll";
-        dll_map_["GetTcpEntry"] = "iphlpapi.dll";
-        dll_map_["GetUdpEntry"] = "iphlpapi.dll";
         dll_map_["OpenPrinterA"] = "winspool.drv";
         dll_map_["OpenPrinterW"] = "winspool.drv";
         dll_map_["ClosePrinter"] = "winspool.drv";
@@ -1762,10 +1933,6 @@ inline void Enricher::init_dll_map()
         dll_map_["WritePrinter"] = "winspool.drv";
         dll_map_["EndPagePrinter"] = "winspool.drv";
         dll_map_["EndDocPrinter"] = "winspool.drv";
-        dll_map_["printf"] = "ucrtbase.dll";
-        dll_map_["fprintf"] = "ucrtbase.dll";
-        dll_map_["sprintf"] = "ucrtbase.dll";
-        dll_map_["sscanf"] = "ucrtbase.dll";
         dll_map_["fopen"] = "ucrtbase.dll";
         dll_map_["fclose"] = "ucrtbase.dll";
         dll_map_["fread"] = "ucrtbase.dll";
@@ -1792,8 +1959,6 @@ inline void Enricher::init_dll_map()
         dll_map_["putchar"] = "ucrtbase.dll";
         dll_map_["getchar"] = "ucrtbase.dll";
         dll_map_["gets_s"] = "ucrtbase.dll";
-        dll_map_["scanf"] = "ucrtbase.dll";
-        dll_map_["fscanf"] = "ucrtbase.dll";
         dll_map_["malloc"] = "ucrtbase.dll";
         dll_map_["calloc"] = "ucrtbase.dll";
         dll_map_["realloc"] = "ucrtbase.dll";
@@ -1801,8 +1966,6 @@ inline void Enricher::init_dll_map()
         dll_map_["abort"] = "ucrtbase.dll";
         dll_map_["exit"] = "ucrtbase.dll";
         dll_map_["_exit"] = "ucrtbase.dll";
-        dll_map_["atexit"] = "ucrtbase.dll";
-        dll_map_["at_quick_exit"] = "ucrtbase.dll";
         dll_map_["system"] = "ucrtbase.dll";
         dll_map_["getenv"] = "ucrtbase.dll";
         dll_map_["_dupenv_s"] = "ucrtbase.dll";
@@ -1836,11 +1999,6 @@ inline void Enricher::init_dll_map()
         dll_map_["bsearch"] = "ucrtbase.dll";
         dll_map_["rand"] = "ucrtbase.dll";
         dll_map_["srand"] = "ucrtbase.dll";
-        dll_map_["time"] = "ucrtbase.dll";
-        dll_map_["localtime"] = "ucrtbase.dll";
-        dll_map_["gmtime"] = "ucrtbase.dll";
-        dll_map_["mktime"] = "ucrtbase.dll";
-        dll_map_["difftime"] = "ucrtbase.dll";
         dll_map_["strftime"] = "ucrtbase.dll";
         dll_map_["_wtoi"] = "ucrtbase.dll";
         dll_map_["_wtol"] = "ucrtbase.dll";
@@ -1872,13 +2030,12 @@ inline void Enricher::init_dll_map()
         dll_map_["CM_Get_Hardware_Profile_Info_ExA"] = "cfgmgr32.dll";
         dll_map_["CM_Get_Hardware_Profile_Info_ExW"] = "cfgmgr32.dll";
         dll_map_["MFCreateAttributes"] = "mfplat.dll";
-        dll_map_["MFCreateMediaSource"] = "mf.dll";
-        dll_map_["MFCreateSourceResolver"] = "mf.dll";
+        dll_map_["MFCreateSourceResolver"] = "mfplat.dll";
         dll_map_["WSAIoctl"] = "ws2_32.dll";
         dll_map_["WSADuplicateSocketA"] = "ws2_32.dll";
         dll_map_["WSAEnumProtocolsA"] = "ws2_32.dll";
         dll_map_["WSAEnumProtocolsW"] = "ws2_32.dll";
-        dll_map_["WSAGetQosByName"] = "ws2_32.dll";
+        dll_map_["WSAGetQOSByName"] = "ws2_32.dll";
         dll_map_["WSAGetOverlappedResult"] = "ws2_32.dll";
         dll_map_["WSACancelBlockingCall"] = "ws2_32.dll";
         dll_map_["WSAIsBlocking"] = "ws2_32.dll";
@@ -1896,8 +2053,6 @@ inline void Enricher::init_dll_map()
         dll_map_["CertSelectCertificateChains"] = "crypt32.dll";
         dll_map_["CertVerifyCertificateChainPolicy"] = "crypt32.dll";
         dll_map_["PFXExportCertStoreEx"] = "crypt32.dll";
-        dll_map_["NCryptGenerateSymmetricKey"] = "ncrypt.dll";
-        dll_map_["NCryptDestroyKey"] = "ncrypt.dll";
         dll_map_["WinHttpSetTimeouts"] = "winhttp.dll";
         dll_map_["WinHttpWriteData"] = "winhttp.dll";
         dll_map_["InternetOpenUrlA"] = "wininet.dll";
@@ -1915,10 +2070,6 @@ inline void Enricher::init_dll_map()
         dll_map_["RoActivateInstance"] = "combase.dll";
         dll_map_["RoGetActivationFactory"] = "combase.dll";
         dll_map_["RoRegisterActivationFactories"] = "combase.dll";
-        dll_map_["RoGetActivationFactoryStatic"] = "combase.dll";
-        dll_map_["RoGetClassObject"] = "combase.dll";
-        dll_map_["RoGetExecutablePath"] = "combase.dll";
-        dll_map_["RoResolveServer"] = "combase.dll";
         dll_map_["WindowsCreateString"] = "combase.dll";
         dll_map_["WindowsDeleteString"] = "combase.dll";
         dll_map_["WindowsDuplicateString"] = "combase.dll";
@@ -1928,114 +2079,35 @@ inline void Enricher::init_dll_map()
         dll_map_["WindowsCreateStringReference"] = "combase.dll";
         dll_map_["WindowsIsStringEmpty"] = "combase.dll";
         dll_map_["WindowsCompareStringOrdinal"] = "combase.dll";
-        dll_map_["WindowsConcatenateStrings"] = "combase.dll";
         dll_map_["WindowsSubstring"] = "combase.dll";
-        dll_map_["WindowsSubstringWithLength"] = "combase.dll";
+        dll_map_["WindowsSubstringWithSpecifiedLength"] = "combase.dll";
         dll_map_["WindowsReplaceString"] = "combase.dll";
         dll_map_["WindowsTrimStringStart"] = "combase.dll";
         dll_map_["WindowsTrimStringEnd"] = "combase.dll";
-        dll_map_["WindowsAllocateString"] = "combase.dll";
-        dll_map_["RoGetMetaDataFile"] = "combase.dll";
-        dll_map_["RoParseTypeName"] = "combase.dll";
-        dll_map_["RoLookupMetaData"] = "combase.dll";
         dll_map_["RoGetParameterizedTypeInstanceIID"] = "combase.dll";
-        dll_map_["RoIsApiContractPresent"] = "combase.dll";
-        dll_map_["RoIsActivationFactory"] = "combase.dll";
-        dll_map_["DeriveSkillActivationFactoryInterface"] = "combase.dll";
         dll_map_["RoFailFastWithErrorContext"] = "combase.dll";
 
         // WinRT Foundation
         dll_map_["RoOriginateError"] = "combase.dll";
         dll_map_["RoOriginateErrorW"] = "combase.dll";
         dll_map_["RoClearError"] = "combase.dll";
-        dll_map_["RoGetErrorReportBlob"] = "combase.dll";
         dll_map_["RoTransformError"] = "combase.dll";
         dll_map_["RoCaptureErrorContext"] = "combase.dll";
-        dll_map_["RoFailFastWithErrorContext"] = "combase.dll";
-        dll_map_["RoGetMatchingErrorInfo"] = "combase.dll";
-        dll_map_["RoServiceCloseCompletionSourceSharedProcess"] = "combase.dll";
 
         // Common Win32 DLL APIs not yet mapped
-        dll_map_["RegOpenKeyExA"] = "advapi32.dll";
-        dll_map_["RegOpenKeyExW"] = "advapi32.dll";
-        dll_map_["RegCloseKey"] = "advapi32.dll";
-        dll_map_["RegQueryValueExA"] = "advapi32.dll";
-        dll_map_["RegQueryValueExW"] = "advapi32.dll";
-        dll_map_["RegSetValueExA"] = "advapi32.dll";
-        dll_map_["RegSetValueExW"] = "advapi32.dll";
-        dll_map_["RegCreateKeyExA"] = "advapi32.dll";
-        dll_map_["RegCreateKeyExW"] = "advapi32.dll";
-        dll_map_["RegDeleteKeyA"] = "advapi32.dll";
-        dll_map_["RegDeleteKeyW"] = "advapi32.dll";
-        dll_map_["RegDeleteValueA"] = "advapi32.dll";
-        dll_map_["RegDeleteValueW"] = "advapi32.dll";
-        dll_map_["RegEnumKeyExA"] = "advapi32.dll";
-        dll_map_["RegEnumKeyExW"] = "advapi32.dll";
-        dll_map_["RegEnumValueA"] = "advapi32.dll";
-        dll_map_["RegEnumValueW"] = "advapi32.dll";
-        dll_map_["OpenSCManagerA"] = "advapi32.dll";
-        dll_map_["OpenSCManagerW"] = "advapi32.dll";
-        dll_map_["OpenServiceA"] = "advapi32.dll";
-        dll_map_["OpenServiceW"] = "advapi32.dll";
-        dll_map_["CloseServiceHandle"] = "advapi32.dll";
-        dll_map_["StartServiceA"] = "advapi32.dll";
-        dll_map_["StartServiceW"] = "advapi32.dll";
-        dll_map_["ControlService"] = "advapi32.dll";
-        dll_map_["QueryServiceStatus"] = "advapi32.dll";
-        dll_map_["CreateServiceA"] = "advapi32.dll";
-        dll_map_["CreateServiceW"] = "advapi32.dll";
-        dll_map_["DeleteService"] = "advapi32.dll";
         dll_map_["GetFileSecurityA"] = "advapi32.dll";
-        dll_map_["GetFileSecurityW"] = "advapi32.dll";
         dll_map_["SetFileSecurityA"] = "advapi32.dll";
-        dll_map_["SetFileSecurityW"] = "advapi32.dll";
-        dll_map_["LookupAccountNameA"] = "advapi32.dll";
-        dll_map_["LookupAccountNameW"] = "advapi32.dll";
-        dll_map_["LookupAccountSidA"] = "advapi32.dll";
-        dll_map_["LookupAccountSidW"] = "advapi32.dll";
-        dll_map_["GetTokenInformation"] = "advapi32.dll";
-        dll_map_["OpenProcessToken"] = "advapi32.dll";
-        dll_map_["AdjustTokenPrivileges"] = "advapi32.dll";
-        dll_map_["LookupPrivilegeValueA"] = "advapi32.dll";
-        dll_map_["LookupPrivilegeValueW"] = "advapi32.dll";
-        dll_map_["InitializeSecurityDescriptor"] = "advapi32.dll";
-        dll_map_["SetSecurityDescriptorDacl"] = "advapi32.dll";
         dll_map_["SetSecurityDescriptorOwner"] = "advapi32.dll";
         dll_map_["SetSecurityDescriptorGroup"] = "advapi32.dll";
         dll_map_["ConvertSidToStringSidA"] = "advapi32.dll";
-        dll_map_["ConvertSidToStringSidW"] = "advapi32.dll";
         dll_map_["ConvertStringSidToSidA"] = "advapi32.dll";
-        dll_map_["ConvertStringSidToSidW"] = "advapi32.dll";
-        dll_map_["InitiateSystemShutdownExA"] = "advapi32.dll";
-        dll_map_["InitiateSystemShutdownExW"] = "advapi32.dll";
-        dll_map_["AbortSystemShutdownA"] = "advapi32.dll";
-        dll_map_["AbortSystemShutdownW"] = "advapi32.dll";
         dll_map_["CreatePrivateObjectSecurity"] = "advapi32.dll";
         dll_map_["AccessCheck"] = "advapi32.dll";
         dll_map_["ImpersonateLoggedOnUser"] = "advapi32.dll";
-        dll_map_["RevertToSelf"] = "advapi32.dll";
-        dll_map_["GetUserNameA"] = "advapi32.dll";
-        dll_map_["GetUserNameW"] = "advapi32.dll";
 
         // setupapi, cfgmgr32, devobj
-        dll_map_["SetupDiGetClassDevsA"] = "setupapi.dll";
-        dll_map_["SetupDiGetClassDevsW"] = "setupapi.dll";
         dll_map_["SetupDiEnumDeviceInterfaces"] = "setupapi.dll";
-        dll_map_["SetupDiGetDeviceInterfaceDetailA"] = "setupapi.dll";
-        dll_map_["SetupDiGetDeviceInterfaceDetailW"] = "setupapi.dll";
-        dll_map_["SetupDiDestroyDeviceInfoList"] = "setupapi.dll";
         dll_map_["SetupDiGetDevicePropertyW"] = "setupapi.dll";
-        dll_map_["SetupDiGetDevicePropertyA"] = "setupapi.dll";
-        dll_map_["CM_Get_Device_IDW"] = "cfgmgr32.dll";
-        dll_map_["CM_Get_Device_IDA"] = "cfgmgr32.dll";
-        dll_map_["CM_Get_Parent"] = "cfgmgr32.dll";
-        dll_map_["CM_Get_Child"] = "cfgmgr32.dll";
-        dll_map_["CM_Get_Sibling"] = "cfgmgr32.dll";
-        dll_map_["CM_Get_Device_ID_ListW"] = "cfgmgr32.dll";
-        dll_map_["CM_Locate_DevNodeW"] = "cfgmgr32.dll";
-        dll_map_["CM_Locate_DevNodeA"] = "cfgmgr32.dll";
-        dll_map_["CM_Get_DevNode_Status"] = "cfgmgr32.dll";
-        dll_map_["CM_Get_Device_Node_Status"] = "cfgmgr32.dll";
         dll_map_["CM_Get_Child_Ex"] = "cfgmgr32.dll";
         dll_map_["CM_Get_Sibling_Ex"] = "cfgmgr32.dll";
         dll_map_["CM_Get_Parent_Ex"] = "cfgmgr32.dll";
@@ -2043,55 +2115,10 @@ inline void Enricher::init_dll_map()
         dll_map_["CM_Get_Depth_Ex"] = "cfgmgr32.dll";
 
         // shell32, shlwapi
-        dll_map_["SHGetFolderPathA"] = "shell32.dll";
-        dll_map_["SHGetFolderPathW"] = "shell32.dll";
-        dll_map_["SHGetKnownFolderPath"] = "shell32.dll";
-        dll_map_["SHFileOperationA"] = "shell32.dll";
-        dll_map_["SHFileOperationW"] = "shell32.dll";
-        dll_map_["ShellExecuteA"] = "shell32.dll";
-        dll_map_["ShellExecuteW"] = "shell32.dll";
-        dll_map_["ShellExecuteExA"] = "shell32.dll";
-        dll_map_["ShellExecuteExW"] = "shell32.dll";
-        dll_map_["SHGetSpecialFolderPathA"] = "shell32.dll";
-        dll_map_["SHGetSpecialFolderPathW"] = "shell32.dll";
-        dll_map_["PathAppendA"] = "shlwapi.dll";
-        dll_map_["PathAppendW"] = "shlwapi.dll";
-        dll_map_["PathCombineA"] = "shlwapi.dll";
-        dll_map_["PathCombineW"] = "shlwapi.dll";
-        dll_map_["PathFileExistsA"] = "shlwapi.dll";
-        dll_map_["PathFileExistsW"] = "shlwapi.dll";
-        dll_map_["PathFindFileNameA"] = "shlwapi.dll";
-        dll_map_["PathFindFileNameW"] = "shlwapi.dll";
-        dll_map_["PathRemoveFileSpecA"] = "shlwapi.dll";
-        dll_map_["PathRemoveFileSpecW"] = "shlwapi.dll";
-        dll_map_["PathStripPathA"] = "shlwapi.dll";
-        dll_map_["PathStripPathW"] = "shlwapi.dll";
-        dll_map_["PathCanonicalizeA"] = "shlwapi.dll";
-        dll_map_["PathCanonicalizeW"] = "shlwapi.dll";
-        dll_map_["PathIsRelativeA"] = "shlwapi.dll";
-        dll_map_["PathIsRelativeW"] = "shlwapi.dll";
-        dll_map_["StrCmpNA"] = "shlwapi.dll";
-        dll_map_["StrCmpNW"] = "shlwapi.dll";
         dll_map_["StrCmpICA"] = "shlwapi.dll";
         dll_map_["StrCmpICW"] = "shlwapi.dll";
-        dll_map_["StrStrA"] = "shlwapi.dll";
-        dll_map_["StrStrW"] = "shlwapi.dll";
-        dll_map_["StrStrIA"] = "shlwapi.dll";
-        dll_map_["StrStrIW"] = "shlwapi.dll";
 
         // iphlpapi
-        dll_map_["GetAdaptersAddresses"] = "iphlpapi.dll";
-        dll_map_["GetAdaptersInfo"] = "iphlpapi.dll";
-        dll_map_["GetBestRoute"] = "iphlpapi.dll";
-        dll_map_["GetBestInterface"] = "iphlpapi.dll";
-        dll_map_["GetIfTable"] = "iphlpapi.dll";
-        dll_map_["GetIpAddrTable"] = "iphlpapi.dll";
-        dll_map_["GetIpForwardTable"] = "iphlpapi.dll";
-        dll_map_["GetTcpTable"] = "iphlpapi.dll";
-        dll_map_["GetUdpTable"] = "iphlpapi.dll";
-        dll_map_["GetTcp6Table"] = "iphlpapi.dll";
-        dll_map_["GetUdp6Table"] = "iphlpapi.dll";
-        dll_map_["NotifyIpInterfaceChange"] = "iphlpapi.dll";
         dll_map_["NotifyRouteChange"] = "iphlpapi.dll";
 
         // msi
@@ -2102,29 +2129,11 @@ inline void Enricher::init_dll_map()
         dll_map_["MsiInstallProductA"] = "msi.dll";
 
         // File I/O
-        dll_map_["CreateFile2"] = "kernel32.dll";
         dll_map_["ReadFileEx"] = "kernel32.dll";
         dll_map_["WriteFileEx"] = "kernel32.dll";
-        dll_map_["LockFile"] = "kernel32.dll";
-        dll_map_["LockFileEx"] = "kernel32.dll";
-        dll_map_["UnlockFile"] = "kernel32.dll";
-        dll_map_["UnlockFileEx"] = "kernel32.dll";
-        dll_map_["GetFileInformationByHandle"] = "kernel32.dll";
-        dll_map_["SetEndOfFile"] = "kernel32.dll";
-        dll_map_["CancelIo"] = "kernel32.dll";
-        dll_map_["CancelIoEx"] = "kernel32.dll";
-        dll_map_["CancelSynchronousIo"] = "kernel32.dll";
-        dll_map_["GetOverlappedResult"] = "kernel32.dll";
-        dll_map_["GetOverlappedResultEx"] = "kernel32.dll";
-        dll_map_["CreateIoCompletionPort"] = "kernel32.dll";
-        dll_map_["GetQueuedCompletionStatus"] = "kernel32.dll";
-        dll_map_["PostQueuedCompletionStatus"] = "kernel32.dll";
         dll_map_["SetFileValidData"] = "kernel32.dll";
-        dll_map_["SetFileIoOverlappedRange"] = "kernel32.dll";
         dll_map_["GetFileTime"] = "kernel32.dll";
         dll_map_["SetFileTime"] = "kernel32.dll";
-        dll_map_["GetFileType"] = "kernel32.dll";
-        dll_map_["DeviceIoControl"] = "kernel32.dll";
 
         // Thread
         dll_map_["CreateRemoteThread"] = "kernel32.dll";
@@ -2144,15 +2153,7 @@ inline void Enricher::init_dll_map()
         dll_map_["TlsFree"] = "kernel32.dll";
         dll_map_["TlsGetValue"] = "kernel32.dll";
         dll_map_["TlsSetValue"] = "kernel32.dll";
-        dll_map_["FlsAlloc"] = "kernel32.dll";
-        dll_map_["FlsFree"] = "kernel32.dll";
-        dll_map_["FlsGetValue"] = "kernel32.dll";
-        dll_map_["FlsSetValue"] = "kernel32.dll";
         dll_map_["InitializeCriticalSectionEx"] = "kernel32.dll";
-        dll_map_["InitializeCriticalSectionAndSpinCount"] = "kernel32.dll";
-        dll_map_["EnterCriticalSection"] = "kernel32.dll";
-        dll_map_["LeaveCriticalSection"] = "kernel32.dll";
-        dll_map_["TryEnterCriticalSection"] = "kernel32.dll";
         dll_map_["InitializeSRWLock"] = "kernel32.dll";
         dll_map_["AcquireSRWLockExclusive"] = "kernel32.dll";
         dll_map_["AcquireSRWLockShared"] = "kernel32.dll";
@@ -2182,8 +2183,6 @@ inline void Enricher::init_dll_map()
         dll_map_["SetThreadpoolWait"] = "kernel32.dll";
         dll_map_["WaitForThreadpoolWaitCallbacks"] = "kernel32.dll";
         dll_map_["CloseThreadpoolWait"] = "kernel32.dll";
-        dll_map_["SetThreadpoolCallbackLibrary"] = "kernel32.dll";
-        dll_map_["SetThreadpoolCallbackPersistent"] = "kernel32.dll";
         dll_map_["TrySubmitThreadpoolCallback"] = "kernel32.dll";
 
         // Memory
@@ -2194,13 +2193,6 @@ inline void Enricher::init_dll_map()
         dll_map_["WriteProcessMemory"] = "kernel32.dll";
         dll_map_["VirtualQuery"] = "kernel32.dll";
         dll_map_["VirtualQueryEx"] = "kernel32.dll";
-        dll_map_["HeapAlloc"] = "kernel32.dll";
-        dll_map_["HeapFree"] = "kernel32.dll";
-        dll_map_["HeapReAlloc"] = "kernel32.dll";
-        dll_map_["HeapSize"] = "kernel32.dll";
-        dll_map_["HeapCompact"] = "kernel32.dll";
-        dll_map_["HeapValidate"] = "kernel32.dll";
-        dll_map_["HeapWalk"] = "kernel32.dll";
         dll_map_["Heap32ListFirst"] = "kernel32.dll";
         dll_map_["Heap32ListNext"] = "kernel32.dll";
         dll_map_["Heap32First"] = "kernel32.dll";
@@ -2208,7 +2200,6 @@ inline void Enricher::init_dll_map()
 
         // Process
         dll_map_["CreateProcessInternalW"] = "kernel32.dll";
-        dll_map_["OpenProcessToken"] = "advapi32.dll";
         dll_map_["DuplicateHandle"] = "kernel32.dll";
         dll_map_["IsProcessInJob"] = "kernel32.dll";
         dll_map_["CreateJobObjectW"] = "kernel32.dll";
@@ -2221,29 +2212,14 @@ inline void Enricher::init_dll_map()
         dll_map_["WaitForSingleObjectEx"] = "kernel32.dll";
         dll_map_["WaitForMultipleObjectsEx"] = "kernel32.dll";
         dll_map_["SignalObjectAndWait"] = "kernel32.dll";
-        dll_map_["CreateEventExW"] = "kernel32.dll";
-        dll_map_["CreateEventExA"] = "kernel32.dll";
         dll_map_["CreateMutexExW"] = "kernel32.dll";
         dll_map_["CreateMutexExA"] = "kernel32.dll";
         dll_map_["CreateSemaphoreExW"] = "kernel32.dll";
         dll_map_["CreateSemaphoreExA"] = "kernel32.dll";
-        dll_map_["OpenEventW"] = "kernel32.dll";
-        dll_map_["OpenEventA"] = "kernel32.dll";
-        dll_map_["OpenMutexW"] = "kernel32.dll";
-        dll_map_["OpenMutexA"] = "kernel32.dll";
-        dll_map_["OpenSemaphoreW"] = "kernel32.dll";
-        dll_map_["OpenSemaphoreA"] = "kernel32.dll";
 
         // Pipe/Mailslot
-        dll_map_["CreateNamedPipeW"] = "kernel32.dll";
-        dll_map_["CreateNamedPipeA"] = "kernel32.dll";
-        dll_map_["ConnectNamedPipe"] = "kernel32.dll";
-        dll_map_["DisconnectNamedPipe"] = "kernel32.dll";
-        dll_map_["PeekNamedPipe"] = "kernel32.dll";
-        dll_map_["TransactNamedPipe"] = "kernel32.dll";
-        dll_map_["GetNamedPipeHandleState"] = "kernel32.dll";
-        dll_map_["SetNamedPipeHandleState"] = "kernel32.dll";
-        dll_map_["GetNamedPipeInfo"] = "kernel32.dll";
+        dll_map_["GetNamedPipeHandleStateA"] = "kernel32.dll";
+        dll_map_["GetNamedPipeHandleStateW"] = "kernel32.dll";
         dll_map_["GetNamedPipeClientProcessId"] = "kernel32.dll";
         dll_map_["GetNamedPipeServerProcessId"] = "kernel32.dll";
         dll_map_["CreateMailslotW"] = "kernel32.dll";
@@ -2253,40 +2229,28 @@ inline void Enricher::init_dll_map()
 
         // Environment
         dll_map_["GetEnvironmentStrings"] = "kernel32.dll";
-        dll_map_["FreeEnvironmentStrings"] = "kernel32.dll";
-        dll_map_["GetEnvironmentVariableW"] = "kernel32.dll";
-        dll_map_["GetEnvironmentVariableA"] = "kernel32.dll";
-        dll_map_["SetEnvironmentVariableW"] = "kernel32.dll";
-        dll_map_["SetEnvironmentVariableA"] = "kernel32.dll";
-        dll_map_["ExpandEnvironmentStringsW"] = "kernel32.dll";
-        dll_map_["ExpandEnvironmentStringsA"] = "kernel32.dll";
+        dll_map_["FreeEnvironmentStringsA"] = "kernel32.dll";
+        dll_map_["FreeEnvironmentStringsW"] = "kernel32.dll";
 
         // Module/Library
         dll_map_["GetModuleHandleExW"] = "kernel32.dll";
         dll_map_["GetModuleHandleExA"] = "kernel32.dll";
-        dll_map_["GetModuleFileNameExA"] = "kernel32.dll";
-        dll_map_["GetModuleFileNameExW"] = "kernel32.dll";
+        dll_map_["GetModuleFileNameExA"] = "psapi.dll";
+        dll_map_["GetModuleFileNameExW"] = "psapi.dll";
         dll_map_["LoadLibraryExW"] = "kernel32.dll";
         dll_map_["LoadLibraryExA"] = "kernel32.dll";
         dll_map_["LoadPackagedLibrary"] = "kernel32.dll";
-        dll_map_["GetProcAddress"] = "kernel32.dll";
         dll_map_["FreeLibraryAndExitThread"] = "kernel32.dll";
         dll_map_["DisableThreadLibraryCalls"] = "kernel32.dll";
 
         // Debug
-        dll_map_["OutputDebugStringA"] = "kernel32.dll";
-        dll_map_["OutputDebugStringW"] = "kernel32.dll";
-        dll_map_["OutputDebugStringExA"] = "kernel32.dll";
-        dll_map_["OutputDebugStringExW"] = "kernel32.dll";
-        dll_map_["IsDebuggerPresent"] = "kernel32.dll";
         dll_map_["CheckRemoteDebuggerPresent"] = "kernel32.dll";
         dll_map_["WaitForDebugEvent"] = "kernel32.dll";
         dll_map_["ContinueDebugEvent"] = "kernel32.dll";
         dll_map_["DebugActiveProcess"] = "kernel32.dll";
         dll_map_["DebugActiveProcessStop"] = "kernel32.dll";
-        dll_map_["DebugBreak"] = "kernel32.dll";
         dll_map_["DebugBreakProcess"] = "kernel32.dll";
-        dll_map_["SetDebugErrorLevel"] = "kernel32.dll";
+        dll_map_["SetDebugErrorLevel"] = "user32.dll";
 
         // Error handling
         dll_map_["FormatMessageA"] = "kernel32.dll";
@@ -2307,27 +2271,12 @@ inline void Enricher::init_dll_map()
         dll_map_["SetLocaleInfoW"] = "kernel32.dll";
 
         // Cryptography
-        dll_map_["CryptAcquireContextA"] = "advapi32.dll";
-        dll_map_["CryptAcquireContextW"] = "advapi32.dll";
-        dll_map_["CryptReleaseContext"] = "advapi32.dll";
         dll_map_["CryptGenRandom"] = "advapi32.dll";
-        dll_map_["CryptImportKey"] = "advapi32.dll";
-        dll_map_["CryptExportKey"] = "advapi32.dll";
-        dll_map_["CryptEncrypt"] = "advapi32.dll";
-        dll_map_["CryptDecrypt"] = "advapi32.dll";
-        dll_map_["CryptDestroyKey"] = "advapi32.dll";
-        dll_map_["CryptCreateHash"] = "advapi32.dll";
-        dll_map_["CryptHashData"] = "advapi32.dll";
-        dll_map_["CryptGetHashParam"] = "advapi32.dll";
-        dll_map_["CryptDestroyHash"] = "advapi32.dll";
         dll_map_["CryptDeriveKey"] = "advapi32.dll";
         dll_map_["CryptSetKeyParam"] = "advapi32.dll";
         dll_map_["CryptGetKeyParam"] = "advapi32.dll";
-        dll_map_["CryptGenKey"] = "advapi32.dll";
 
         // Timer
-        dll_map_["QueryPerformanceCounter"] = "kernel32.dll";
-        dll_map_["QueryPerformanceFrequency"] = "kernel32.dll";
         dll_map_["GetSystemTime"] = "kernel32.dll";
         dll_map_["GetLocalTime"] = "kernel32.dll";
         dll_map_["SetSystemTime"] = "kernel32.dll";
@@ -2356,9 +2305,6 @@ inline void Enricher::init_dll_map()
         dll_map_["GetWindowsDirectoryW"] = "kernel32.dll";
         dll_map_["GetSystemWindowsDirectoryA"] = "kernel32.dll";
         dll_map_["GetSystemWindowsDirectoryW"] = "kernel32.dll";
-        dll_map_["GetTempPathA"] = "kernel32.dll";
-        dll_map_["GetTempPathW"] = "kernel32.dll";
-        dll_map_["GetSystemInfo"] = "kernel32.dll";
         dll_map_["GetNativeSystemInfo"] = "kernel32.dll";
         dll_map_["IsProcessorFeaturePresent"] = "kernel32.dll";
         dll_map_["GetProductInfo"] = "kernel32.dll";
@@ -2389,11 +2335,6 @@ inline void Enricher::init_dll_map()
         dll_map_["IsCharUpperW"] = "user32.dll";
 
         // Clipboard
-        dll_map_["OpenClipboard"] = "user32.dll";
-        dll_map_["CloseClipboard"] = "user32.dll";
-        dll_map_["EmptyClipboard"] = "user32.dll";
-        dll_map_["GetClipboardData"] = "user32.dll";
-        dll_map_["SetClipboardData"] = "user32.dll";
         dll_map_["CountClipboardFormats"] = "user32.dll";
         dll_map_["EnumClipboardFormats"] = "user32.dll";
         dll_map_["GetClipboardFormatNameA"] = "user32.dll";
@@ -2417,7 +2358,6 @@ inline void Enricher::init_dll_map()
         dll_map_["DdeDisconnect"] = "user32.dll";
         dll_map_["DdeDisconnectList"] = "user32.dll";
         dll_map_["DdeCreateDataHandle"] = "user32.dll";
-        dll_map_["DdeCreateDataPointer"] = "user32.dll";
         dll_map_["DdeFreeDataHandle"] = "user32.dll";
         dll_map_["DdeGetData"] = "user32.dll";
         dll_map_["DdeAccessData"] = "user32.dll";
@@ -2433,8 +2373,6 @@ inline void Enricher::init_dll_map()
         dll_map_["DdeEnableCallback"] = "user32.dll";
         dll_map_["DdeQueryConvInfo"] = "user32.dll";
         dll_map_["DdeSetUserHandle"] = "user32.dll";
-        dll_map_["DdeGetDataHandle"] = "user32.dll";
-        dll_map_["DdeQueryHotKey"] = "user32.dll";
 
         // Communication
         dll_map_["BuildCommDCBAndTimeoutsA"] = "kernel32.dll";
@@ -2457,33 +2395,19 @@ inline void Enricher::init_dll_map()
         dll_map_["TransmitCommChar"] = "kernel32.dll";
         dll_map_["SetCommConfig"] = "kernel32.dll";
         dll_map_["GetCommConfig"] = "kernel32.dll";
-        dll_map_["SetCommPort"] = "kernel32.dll";
-        dll_map_["GetCommPorts"] = "kernel32.dll";
-        dll_map_["SetCommBreakEx"] = "kernel32.dll";
-        dll_map_["ClearCommBreakEx"] = "kernel32.dll";
 
         // Console
-        dll_map_["AllocConsole"] = "kernel32.dll";
-        dll_map_["FreeConsole"] = "kernel32.dll";
         dll_map_["GetConsoleWindow"] = "kernel32.dll";
-        dll_map_["GetConsoleMode"] = "kernel32.dll";
-        dll_map_["SetConsoleMode"] = "kernel32.dll";
         dll_map_["GetConsoleCP"] = "kernel32.dll";
         dll_map_["SetConsoleCP"] = "kernel32.dll";
         dll_map_["GetConsoleOutputCP"] = "kernel32.dll";
         dll_map_["SetConsoleOutputCP"] = "kernel32.dll";
-        dll_map_["ReadConsoleA"] = "kernel32.dll";
-        dll_map_["ReadConsoleW"] = "kernel32.dll";
-        dll_map_["WriteConsoleA"] = "kernel32.dll";
-        dll_map_["WriteConsoleW"] = "kernel32.dll";
         dll_map_["WriteConsoleOutputA"] = "kernel32.dll";
         dll_map_["WriteConsoleOutputW"] = "kernel32.dll";
         dll_map_["ReadConsoleOutputA"] = "kernel32.dll";
         dll_map_["ReadConsoleOutputW"] = "kernel32.dll";
         dll_map_["GetConsoleTitleA"] = "kernel32.dll";
-        dll_map_["GetConsoleTitleW"] = "kernel32.dll";
         dll_map_["SetConsoleTitleA"] = "kernel32.dll";
-        dll_map_["SetConsoleTitleW"] = "kernel32.dll";
         dll_map_["FillConsoleOutputCharacterA"] = "kernel32.dll";
         dll_map_["FillConsoleOutputCharacterW"] = "kernel32.dll";
         dll_map_["FillConsoleOutputAttribute"] = "kernel32.dll";
@@ -2508,18 +2432,15 @@ inline void Enricher::init_dll_map()
         dll_map_["GetConsoleOriginalTitleA"] = "kernel32.dll";
         dll_map_["GetConsoleOriginalTitleW"] = "kernel32.dll";
         dll_map_["SetConsoleIcon"] = "kernel32.dll";
-        dll_map_["GetConsoleIcon"] = "kernel32.dll";
 
         // CRT
-        dll_map_["_set_invalid_parameter_handler"] = "kernel32.dll";
-        dll_map_["_set_purecall_handler"] = "kernel32.dll";
-        dll_map_["_set_abort_behavior"] = "kernel32.dll";
-        dll_map_["_configure_narrow_argv"] = "kernel32.dll";
-        dll_map_["_configure_wide_argv"] = "kernel32.dll";
-        dll_map_["_initialize_narrow_environment"] = "kernel32.dll";
-        dll_map_["_initialize_wide_environment"] = "kernel32.dll";
-        dll_map_["_decode_pointer"] = "kernel32.dll";
-        dll_map_["_encode_pointer"] = "kernel32.dll";
+        dll_map_["_set_invalid_parameter_handler"] = "ucrtbase.dll";
+        dll_map_["_set_purecall_handler"] = "vcruntime140.dll";
+        dll_map_["_set_abort_behavior"] = "ucrtbase.dll";
+        dll_map_["_configure_narrow_argv"] = "ucrtbase.dll";
+        dll_map_["_configure_wide_argv"] = "ucrtbase.dll";
+        dll_map_["_initialize_narrow_environment"] = "ucrtbase.dll";
+        dll_map_["_initialize_wide_environment"] = "ucrtbase.dll";
     }
 
 inline void Enricher::enrich_type(Item& item)
@@ -2540,7 +2461,7 @@ inline void Enricher::enrich_type(Item& item)
 
         switch (td.kind)
         {
-            case Kind::Class: td.attributes.push_back(attr::make_type_kind(attr::TypeKindVal::Struct)); break;
+            case Kind::Class: td.attributes.push_back(attr::make_type_kind(attr::TypeKindVal::Class)); break;
             case Kind::Enum: td.attributes.push_back(attr::make_type_kind(attr::TypeKindVal::Enum)); break;
             case Kind::Struct: td.attributes.push_back(attr::make_type_kind(attr::TypeKindVal::Struct)); break;
             case Kind::Union: td.attributes.push_back(attr::make_type_kind(attr::TypeKindVal::Union)); break;
@@ -2981,8 +2902,10 @@ inline void Enricher::detect_ioctl_constants(TDef& td)
                 ici.raw_code = (uint32_t)val;
                 ici.device_type = (uint32_t)((val >> 16) & 0xFFFF);
                 ici.function_code = (uint32_t)((val >> 2) & 0xFFF);
-                ici.method = (attr::IoctlMethod)((val >> 14) & 0x3);
-                ici.access = (attr::IoctlAccess)(val & 0x3);
+                // CTL_CODE(DeviceType, Function, Method, Access) =
+                //   (DeviceType << 16) | (Access << 14) | (Function << 2) | Method
+                ici.method = (attr::IoctlMethod)(val & 0x3);
+                ici.access = (attr::IoctlAccess)((val >> 14) & 0x3);
                 td.attributes.push_back(attr::make_ioctl_code(ici));
                 td.attributes.push_back(attr::make_ioctl_buffering((uint32_t)ici.method));
             }
@@ -3148,34 +3071,56 @@ inline void Enricher::resolve_aw_suffixes()
             auto ht = handle_map_.find(td.name);
             if (ht != handle_map_.end())
             {
-                const char* close_fn = "CloseHandle";
-                switch (ht->second)
-                {
-                    case attr::HandleKind::Registry: close_fn = "RegCloseKey"; break;
-                    case attr::HandleKind::Service:
-                    case attr::HandleKind::SCManager: close_fn = "CloseServiceHandle"; break;
-                    case attr::HandleKind::Find: close_fn = "FindClose"; break;
-                    case attr::HandleKind::ChangeNotification: close_fn = "FindCloseChangeNotification"; break;
-                    case attr::HandleKind::Memory:
-                    case attr::HandleKind::FileMapping: close_fn = "UnmapViewOfFile"; break;
-                    case attr::HandleKind::Socket: close_fn = "closesocket"; break;
-                    case attr::HandleKind::DC: close_fn = "DeleteDC"; break;
-                    case attr::HandleKind::Bitmap:
-                    case attr::HandleKind::Brush:
-                    case attr::HandleKind::Font:
-                    case attr::HandleKind::Pen:
-                    case attr::HandleKind::Region: close_fn = "DeleteObject"; break;
-                    case attr::HandleKind::Icon: close_fn = "DestroyIcon"; break;
-                    case attr::HandleKind::Cursor: close_fn = "DestroyCursor"; break;
-                    case attr::HandleKind::Menu: close_fn = "DestroyMenu"; break;
-                    case attr::HandleKind::Window: close_fn = "DestroyWindow"; break;
-                    case attr::HandleKind::Clipboard: close_fn = "CloseClipboard"; break;
-                    case attr::HandleKind::Desktop: close_fn = "CloseDesktop"; break;
-                    case attr::HandleKind::WindowStation: close_fn = "CloseWindowStation"; break;
-                    case attr::HandleKind::Monitor: close_fn = "DestroyMonitor"; break;
-                    default: break;
+                // Exact per-handle close function (null = non-owning / no close API)
+                static const std::unordered_map<std::string_view, const char*> exact_close = {
+                    {"HANDLE",              "CloseHandle"},
+                    {"HWND",                "DestroyWindow"},
+                    {"HKEY",                "RegCloseKey"},
+                    {"HMODULE",             "FreeLibrary"},
+                    {"HINSTANCE",           "FreeLibrary"},
+                    {"HDC",                 "DeleteDC"},
+                    {"HBRUSH",              "DeleteObject"},
+                    {"HFONT",               "DeleteObject"},
+                    {"HPEN",                "DeleteObject"},
+                    {"HRGN",                "DeleteObject"},
+                    {"HBITMAP",             "DeleteObject"},
+                    {"HGDIOBJ",             "DeleteObject"},
+                    {"HPALETTE",            "DeleteObject"},
+                    {"HICON",               "DestroyIcon"},
+                    {"HCURSOR",             "DestroyCursor"},
+                    {"HMENU",               "DestroyMenu"},
+                    {"HACCEL",              "DestroyAcceleratorTable"},
+                    {"HMETAFILE",           "DeleteMetaFile"},
+                    {"HENHMETAFILE",        "DeleteEnhMetaFile"},
+                    {"HGLRC",               "wglDeleteContext"},
+                    {"HGLOBAL",             "GlobalFree"},
+                    {"HLOCAL",              "LocalFree"},
+                    {"HDROP",               "DragFinish"},
+                    {"HDEVNOTIFY",          "UnregisterDeviceNotification"},
+                    {"HPOWERNOTIFY",        "UnregisterPowerSettingNotification"},
+                    {"HWINSTA",             "CloseWindowStation"},
+                    {"HDESK",               "CloseDesktop"},
+                    {"SC_HANDLE",           "CloseServiceHandle"},
+                    {"SOCKET",              "closesocket"},
+                    {"HCRYPTPROV",          "CryptReleaseContext"},
+                    {"HCRYPTKEY",           "CryptDestroyKey"},
+                    {"HCRYPTHASH",          "CryptDestroyHash"},
+                    {"HCERTSTORE",          "CertCloseStore"},
+                    {"HCRYPTMSG",           "CryptMsgClose"},
+                    {"BCRYPT_ALG_HANDLE",   "BCryptCloseAlgorithmProvider"},
+                    {"BCRYPT_KEY_HANDLE",   "BCryptDestroyKey"},
+                    {"BCRYPT_HASH_HANDLE",  "BCryptDestroyHash"},
+                    {"BCRYPT_SECRET_HANDLE","BCryptDestroySecret"},
+                    {"NCRYPT_KEY_HANDLE",   "NCryptFreeObject"},
+                    {"NCRYPT_PROV_HANDLE",  "NCryptFreeObject"},
+                    {"HINTERNET",           "InternetCloseHandle"},
+                    {"HDEVINFO",            "SetupDiDestroyDeviceInfoList"},
+                    {"HWAVEOUT",            "waveOutClose"},
+                    {"HWAVEIN",             "waveInClose"},
+                };
+                if (auto cit = exact_close.find(td.name); cit != exact_close.end()) {
+                    td.attributes.push_back(attr::make_close_function(cit->second));
                 }
-                td.attributes.push_back(attr::make_close_function(close_fn));
                 td.attributes.push_back(attr::make_handle_access(3)); // Read|Write -> All
             }
         }

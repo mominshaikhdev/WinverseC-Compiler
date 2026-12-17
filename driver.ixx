@@ -29,189 +29,174 @@ public:
     State& st;
     explicit DriverEnricher(State& s) : st(s) {}
 
-    // KMDF/UMDF framework function DLL mappings
+    // KMDF/UMDF framework function module mappings (wdfldr.sys)
     static inline const std::unordered_map<std::string, std::string> KMDF_DLLS = {
         // Device
-        {"WdfDeviceCreate","wdfldr.dll"},{"WdfDeviceWdmGetDeviceObject","wdfldr.dll"},
-        {"WdfDeviceGetDeviceIoTarget","wdfldr.dll"},
-        {"WdfDeviceInitSetIoInCallerContextCallback","wdfldr.dll"},
-        {"WdfDeviceInitSetPnpDispatchCallback","wdfldr.dll"},
-        {"WdfDeviceInitSetPowerDispatchCallback","wdfldr.dll"},
-        {"WdfDeviceInitSetFxDriverCallback","wdfldr.dll"},
-        {"WdfDeviceSetRequestDispatchCallback","wdfldr.dll"},
-        {"WdfDeviceWdmGetAttachedDeviceObject","wdfldr.dll"},
-        {"WdfDeviceWdmGetDeviceObject","wdfldr.dll"},
-        {"WdfDeviceSetFailed","wdfldr.dll"},
-        {"WdfDeviceWdmGetPhysicalDevice","wdfldr.dll"},
-        {"WdfDeviceAssignS0IdleSettings","wdfldr.dll"},
-        {"WdfDeviceAssignS0WakeSettings","wdfldr.dll"},
-        {"WdfDeviceSetFailed","wdfldr.dll"},
-        {"WdfDeviceStopIdle","wdfldr.dll"},{"WdfDeviceStart","wdfldr.dll"},
-        {"WdfDeviceFinishInitializing","wdfldr.dll"},
-        {"WdfDeviceSetDeviceCapabilities","wdfldr.dll"},
-        {"WdfDeviceSetDeviceCapabilities","wdfldr.dll"},
-        {"WdfDeviceGetDeviceCapabilities","wdfldr.dll"},
-        {"WdfDeviceGetDriver","wdfldr.dll"},
-        {"WdfDeviceSetPnpCapabilities","wdfldr.dll"},
-        {"WdfDeviceSetPowerCapabilities","wdfldr.dll"},
+        {"WdfDeviceCreate","wdfldr.sys"},{"WdfDeviceWdmGetDeviceObject","wdfldr.sys"},
+        {"WdfDeviceGetDeviceIoTarget","wdfldr.sys"},
+        {"WdfDeviceInitSetIoInCallerContextCallback","wdfldr.sys"},
+        {"WdfDeviceInitSetPnpDispatchCallback","wdfldr.sys"},
+        {"WdfDeviceInitSetPowerDispatchCallback","wdfldr.sys"},
+        {"WdfDeviceInitSetFxDriverCallback","wdfldr.sys"},
+        {"WdfDeviceSetRequestDispatchCallback","wdfldr.sys"},
+        {"WdfDeviceWdmGetAttachedDeviceObject","wdfldr.sys"},
+        {"WdfDeviceSetFailed","wdfldr.sys"},
+        {"WdfDeviceWdmGetPhysicalDevice","wdfldr.sys"},
+        {"WdfDeviceAssignS0IdleSettings","wdfldr.sys"},
+        {"WdfDeviceAssignS0WakeSettings","wdfldr.sys"},
+        {"WdfDeviceStopIdle","wdfldr.sys"},{"WdfDeviceStart","wdfldr.sys"},
+        {"WdfDeviceFinishInitializing","wdfldr.sys"},
+        {"WdfDeviceSetDeviceCapabilities","wdfldr.sys"},
+        {"WdfDeviceGetDeviceCapabilities","wdfldr.sys"},
+        {"WdfDeviceGetDriver","wdfldr.sys"},
+        {"WdfDeviceSetPnpCapabilities","wdfldr.sys"},
+        {"WdfDeviceSetPowerCapabilities","wdfldr.sys"},
 
         // Driver
-        {"WdfDriverCreate","wdfldr.dll"},{"WdfDriverGetRegistryPath","wdfldr.dll"},
-        {"WdfDriverWdmGetDriverObject","wdfldr.dll"},{"WdfDriverOpenParametersRegistryKey","wdfldr.dll"},
-        {"WdfDriverGetWdfDriverHandle","wdfldr.dll"},
-        {"WdfDriverRetrieveVersionFromFileDescription","wdfldr.dll"},
-        {"WdfDriverRetrieveVersionInformation","wdfldr.dll"},
+        {"WdfDriverCreate","wdfldr.sys"},{"WdfDriverGetRegistryPath","wdfldr.sys"},
+        {"WdfDriverWdmGetDriverObject","wdfldr.sys"},{"WdfDriverOpenParametersRegistryKey","wdfldr.sys"},
+        {"WdfDriverGetWdfDriverHandle","wdfldr.sys"},
+        {"WdfDriverRetrieveVersionFromFileDescription","wdfldr.sys"},
+        {"WdfDriverRetrieveVersionInformation","wdfldr.sys"},
 
         // I/O Queue
-        {"WdfIoQueueCreate","wdfldr.dll"},{"WdfIoQueueGetState","wdfldr.dll"},
-        {"WdfIoQueueFindRequest","wdfldr.dll"},{"WdfIoQueueRetrieveFoundRequest","wdfldr.dll"},
-        {"WdfIoQueueRetrieveRequest","wdfldr.dll"},{"WdfIoQueueRetrieveNextRequest","wdfldr.dll"},
-        {"WdfIoQueueStart","wdfldr.dll"},{"WdfIoQueueStop","wdfldr.dll"},
-        {"WdfIoQueueDrain","wdfldr.dll"},{"WdfIoQueueDrainSynchronously","wdfldr.dll"},
-        {"WdfIoQueuePurge","wdfldr.dll"},{"WdfIoQueuePurgeSynchronously","wdfldr.dll"},
-        {"WdfIoQueueReadyNotify","wdfldr.dll"},
-        {"WdfIoQueueGetDevice","wdfldr.dll"},{"WdfIoQueueGetFileObject","wdfldr.dll"},
-        {"WdfIoQueueStopSynchronously","wdfldr.dll"},
-        {"WdfIoQueueStartSynchronously","wdfldr.dll"},
-        {"WdfIoQueuePurgeStop","wdfldr.dll"},{"WdfIoQueuePurgeStopSynchronously","wdfldr.dll"},
-        {"WdfIoQueuePurgeStart","wdfldr.dll"},{"WdfIoQueuePurgeStartSynchronously","wdfldr.dll"},
-        {"WdfIoQueueGetState","wdfldr.dll"},
-        {"WdfIoQueueFindRequest","wdfldr.dll"},{"WdfIoQueueRetrieveFoundRequest","wdfldr.dll"},
-        {"WdfIoQueueIsCxWdfIoQueue","wdfldr.dll"},
-        {"WdfIoQueueGetDispatchType","wdfldr.dll"},
-        {"WdfIoQueueGetRequestCount","wdfldr.dll"},
-        {"WdfIoQueueWdmGetIoQueue","wdfldr.dll"},
+        {"WdfIoQueueCreate","wdfldr.sys"},{"WdfIoQueueGetState","wdfldr.sys"},
+        {"WdfIoQueueFindRequest","wdfldr.sys"},{"WdfIoQueueRetrieveFoundRequest","wdfldr.sys"},
+        {"WdfIoQueueRetrieveRequest","wdfldr.sys"},{"WdfIoQueueRetrieveNextRequest","wdfldr.sys"},
+        {"WdfIoQueueStart","wdfldr.sys"},{"WdfIoQueueStop","wdfldr.sys"},
+        {"WdfIoQueueDrain","wdfldr.sys"},{"WdfIoQueueDrainSynchronously","wdfldr.sys"},
+        {"WdfIoQueuePurge","wdfldr.sys"},{"WdfIoQueuePurgeSynchronously","wdfldr.sys"},
+        {"WdfIoQueueReadyNotify","wdfldr.sys"},
+        {"WdfIoQueueGetDevice","wdfldr.sys"},{"WdfIoQueueGetFileObject","wdfldr.sys"},
+        {"WdfIoQueueStopSynchronously","wdfldr.sys"},
+        {"WdfIoQueueStartSynchronously","wdfldr.sys"},
+        {"WdfIoQueuePurgeStop","wdfldr.sys"},{"WdfIoQueuePurgeStopSynchronously","wdfldr.sys"},
+        {"WdfIoQueuePurgeStart","wdfldr.sys"},{"WdfIoQueuePurgeStartSynchronously","wdfldr.sys"},
+        {"WdfIoQueueIsCxWdfIoQueue","wdfldr.sys"},
+        {"WdfIoQueueGetDispatchType","wdfldr.sys"},
+        {"WdfIoQueueGetRequestCount","wdfldr.sys"},
+        {"WdfIoQueueWdmGetIoQueue","wdfldr.sys"},
 
         // Request
-        {"WdfRequestComplete","wdfldr.dll"},{"WdfRequestCompleteWithPriorityBoost","wdfldr.dll"},
-        {"WdfRequestCompleteWithInformation","wdfldr.dll"},{"WdfRequestCompleteWithInformation2","wdfldr.dll"},
-        {"WdfRequestRetrieveInputBuffer","wdfldr.dll"},{"WdfRequestRetrieveOutputBuffer","wdfldr.dll"},
-        {"WdfRequestRetrieveUnsafeUserInputBuffer","wdfldr.dll"},
-        {"WdfRequestRetrieveUnsafeUserOutputBuffer","wdfldr.dll"},
-        {"WdfRequestMarkCancelable","wdfldr.dll"},{"WdfRequestUnmarkCancelable","wdfldr.dll"},
-        {"WdfRequestIsCanceled","wdfldr.dll"},{"WdfRequestGetStatus","wdfldr.dll"},
-        {"WdfRequestGetIoQueue","wdfldr.dll"},{"WdfRequestSend","wdfldr.dll"},
-        {"WdfRequestForwardToIoQueue","wdfldr.dll"},
-        {"WdfRequestForwardToParentIoQueue","wdfldr.dll"},
-        {"WdfRequestGetFileObject","wdfldr.dll"},{"WdfRequestGetRequestMode","wdfldr.dll"},
-        {"WdfRequestFormatRequestUsingCurrentType","wdfldr.dll"},
-        {"WdfRequestFormatRequestUsingType","wdfldr.dll"},
-        {"WdfRequestFormatRequestUsingTypeAndFlags","wdfldr.dll"},
-        {"WdfRequestWdmGetIrp","wdfldr.dll"},
-        {"WdfRequestIsForwarded","wdfldr.dll"},
-        {"WdfRequestGetInformation","wdfldr.dll"},{"WdfRequestSetInformation","wdfldr.dll"},
-        {"WdfRequestGetParameters","wdfldr.dll"},
-        {"WdfRequestGetIoStatus","wdfldr.dll"},
-        {"WdfRequestChangeTargetQueue","wdfldr.dll"},
-        {"WdfRequestChangeTargetIoQueue","wdfldr.dll"},
-        {"WdfRequestChangeTargetIoQueue","wdfldr.dll"},
-        {"WdfRequestGetDriver","wdfldr.dll"},{"WdfRequestGetDevice","wdfldr.dll"},
-        {"WdfRequestGetFileObject","wdfldr.dll"},
-        {"WdfRequestComplete","wdfldr.dll"},{"WdfRequestCompleteWithPriorityBoost","wdfldr.dll"},
-        {"WdfRequestCompleteWithInformation","wdfldr.dll"},
-        {"WdfRequestMarkCancelableEx","wdfldr.dll"},
-        {"WdfRequestUnmarkCancelableEx","wdfldr.dll"},
-        {"WdfRequestStopAcknowledge","wdfldr.dll"},
-        {"WdfRequestForwardToIoQueue","wdfldr.dll"},
-        {"WdfRequestForwardToParentIoQueue","wdfldr.dll"},
-        {"WdfRequestGetRequestMode","wdfldr.dll"},
-        {"WdfRequestRetrieveInputWdmMdl","wdfldr.dll"},
-        {"WdfRequestRetrieveOutputWdmMdl","wdfldr.dll"},
-        {"WdfRequestRetrieveUnsafeUserInputBuffer","wdfldr.dll"},
-        {"WdfRequestRetrieveUnsafeUserOutputBuffer","wdfldr.dll"},
+        {"WdfRequestComplete","wdfldr.sys"},{"WdfRequestCompleteWithPriorityBoost","wdfldr.sys"},
+        {"WdfRequestCompleteWithInformation","wdfldr.sys"},{"WdfRequestCompleteWithInformation2","wdfldr.sys"},
+        {"WdfRequestRetrieveInputBuffer","wdfldr.sys"},{"WdfRequestRetrieveOutputBuffer","wdfldr.sys"},
+        {"WdfRequestRetrieveUnsafeUserInputBuffer","wdfldr.sys"},
+        {"WdfRequestRetrieveUnsafeUserOutputBuffer","wdfldr.sys"},
+        {"WdfRequestMarkCancelable","wdfldr.sys"},{"WdfRequestUnmarkCancelable","wdfldr.sys"},
+        {"WdfRequestIsCanceled","wdfldr.sys"},{"WdfRequestGetStatus","wdfldr.sys"},
+        {"WdfRequestGetIoQueue","wdfldr.sys"},{"WdfRequestSend","wdfldr.sys"},
+        {"WdfRequestForwardToIoQueue","wdfldr.sys"},
+        {"WdfRequestForwardToParentIoQueue","wdfldr.sys"},
+        {"WdfRequestGetFileObject","wdfldr.sys"},{"WdfRequestGetRequestMode","wdfldr.sys"},
+        {"WdfRequestFormatRequestUsingCurrentType","wdfldr.sys"},
+        {"WdfRequestFormatRequestUsingType","wdfldr.sys"},
+        {"WdfRequestFormatRequestUsingTypeAndFlags","wdfldr.sys"},
+        {"WdfRequestWdmGetIrp","wdfldr.sys"},
+        {"WdfRequestIsForwarded","wdfldr.sys"},
+        {"WdfRequestGetInformation","wdfldr.sys"},{"WdfRequestSetInformation","wdfldr.sys"},
+        {"WdfRequestGetParameters","wdfldr.sys"},
+        {"WdfRequestGetIoStatus","wdfldr.sys"},
+        {"WdfRequestChangeTargetQueue","wdfldr.sys"},
+        {"WdfRequestChangeTargetIoQueue","wdfldr.sys"},
+        {"WdfRequestGetDriver","wdfldr.sys"},{"WdfRequestGetDevice","wdfldr.sys"},
+        {"WdfRequestMarkCancelableEx","wdfldr.sys"},
+        {"WdfRequestUnmarkCancelableEx","wdfldr.sys"},
+        {"WdfRequestStopAcknowledge","wdfldr.sys"},
+        {"WdfRequestRetrieveInputWdmMdl","wdfldr.sys"},
+        {"WdfRequestRetrieveOutputWdmMdl","wdfldr.sys"},
 
         // Object
-        {"WdfObjectCreate","wdfldr.dll"},{"WdfObjectDelete","wdfldr.dll"},
-        {"WdfObjectReference","wdfldr.dll"},{"WdfObjectDereference","wdfldr.dll"},
-        {"WdfObjectReferenceActual","wdfldr.dll"},{"WdfObjectDereferenceActual","wdfldr.dll"},
-        {"WdfObjectAcquireLock","wdfldr.dll"},{"WdfObjectReleaseLock","wdfldr.dll"},
-        {"WdfObjectGet","wdfldr.dll"},{"WdfObjectGetImplType","wdfldr.dll"},
-        {"WdfObjectGetParent","wdfldr.dll"},{"WdfObjectSetParent","wdfldr.dll"},
-        {"WdfObjectGetDesktopObject","wdfldr.dll"},
-        {"WdfObjectGetWdmWaitHandle","wdfldr.dll"},
-        {"WdfObjectGetWdmSignalObject","wdfldr.dll"},
-        {"WdfObjectGetWdmObjectId","wdfldr.dll"},
+        {"WdfObjectCreate","wdfldr.sys"},{"WdfObjectDelete","wdfldr.sys"},
+        {"WdfObjectReference","wdfldr.sys"},{"WdfObjectDereference","wdfldr.sys"},
+        {"WdfObjectReferenceActual","wdfldr.sys"},{"WdfObjectDereferenceActual","wdfldr.sys"},
+        {"WdfObjectAcquireLock","wdfldr.sys"},{"WdfObjectReleaseLock","wdfldr.sys"},
+        {"WdfObjectGet","wdfldr.sys"},{"WdfObjectGetImplType","wdfldr.sys"},
+        {"WdfObjectGetParent","wdfldr.sys"},{"WdfObjectSetParent","wdfldr.sys"},
+        {"WdfObjectGetDesktopObject","wdfldr.sys"},
+        {"WdfObjectGetWdmWaitHandle","wdfldr.sys"},
+        {"WdfObjectGetWdmSignalObject","wdfldr.sys"},
+        {"WdfObjectGetWdmObjectId","wdfldr.sys"},
 
         // Timer
-        {"WdfTimerCreate","wdfldr.dll"},{"WdfTimerStart","wdfldr.dll"},
-        {"WdfTimerStop","wdfldr.dll"},{"WdfTimerGetDueTime","wdfldr.dll"},
-        {"WdfTimerGetDevice","wdfldr.dll"},{"WdfTimerGetActiveCount","wdfldr.dll"},
-        {"WdfTimerConfigure","wdfldr.dll"},
-        {"WdfTimerPurge","wdfldr.dll"},{"WdfTimerPurgeSynchronously","wdfldr.dll"},
+        {"WdfTimerCreate","wdfldr.sys"},{"WdfTimerStart","wdfldr.sys"},
+        {"WdfTimerStop","wdfldr.sys"},{"WdfTimerGetDueTime","wdfldr.sys"},
+        {"WdfTimerGetDevice","wdfldr.sys"},{"WdfTimerGetActiveCount","wdfldr.sys"},
+        {"WdfTimerConfigure","wdfldr.sys"},
+        {"WdfTimerPurge","wdfldr.sys"},{"WdfTimerPurgeSynchronously","wdfldr.sys"},
 
         // Work Item
-        {"WdfWorkItemCreate","wdfldr.dll"},{"WdfWorkItemEnqueue","wdfldr.dll"},
-        {"WdfWorkItemDequeue","wdfldr.dll"},{"WdfWorkItemFlush","wdfldr.dll"},
-        {"WdfWorkItemGetDevice","wdfldr.dll"},
-        {"WdfWorkItemIsQueued","wdfldr.dll"},
+        {"WdfWorkItemCreate","wdfldr.sys"},{"WdfWorkItemEnqueue","wdfldr.sys"},
+        {"WdfWorkItemDequeue","wdfldr.sys"},{"WdfWorkItemFlush","wdfldr.sys"},
+        {"WdfWorkItemGetDevice","wdfldr.sys"},
+        {"WdfWorkItemIsQueued","wdfldr.sys"},
 
         // Interrupt
-        {"WdfInterruptCreate","wdfldr.dll"},{"WdfInterruptGetInfo","wdfldr.dll"},
-        {"WdfInterruptAcquireLock","wdfldr.dll"},{"WdfInterruptReleaseLock","wdfldr.dll"},
-        {"WdfInterruptEnable","wdfldr.dll"},{"WdfInterruptDisable","wdfldr.dll"},
-        {"WdfInterruptQueueDpcForIsr","wdfldr.dll"},
-        {"WdfInterruptQueueWorkItemForIsr","wdfldr.dll"},
-        {"WdfInterruptSynchronize","wdfldr.dll"},
+        {"WdfInterruptCreate","wdfldr.sys"},{"WdfInterruptGetInfo","wdfldr.sys"},
+        {"WdfInterruptAcquireLock","wdfldr.sys"},{"WdfInterruptReleaseLock","wdfldr.sys"},
+        {"WdfInterruptEnable","wdfldr.sys"},{"WdfInterruptDisable","wdfldr.sys"},
+        {"WdfInterruptQueueDpcForIsr","wdfldr.sys"},
+        {"WdfInterruptQueueWorkItemForIsr","wdfldr.sys"},
+        {"WdfInterruptSynchronize","wdfldr.sys"},
 
         // DMA
-        {"WdfDmaEnablerCreate","wdfldr.dll"},
-        {"WdfDmaTransactionInitialize","wdfldr.dll"},
-        {"WdfDmaTransactionExecute","wdfldr.dll"},
-        {"WdfDmaTransactionRelease","wdfldr.dll"},
-        {"WdfDmaTransactionAllocateResources","wdfldr.dll"},
-        {"WdfDmaTransactionFreeResources","wdfldr.dll"},
-        {"WdfDmaTransactionCancel","wdfldr.dll"},
-        {"WdfDmaTransactionGetDeviceControlBuffer","wdfldr.dll"},
-        {"WdfDmaTransactionGetCurrentScatterGather","wdfldr.dll"},
-        {"WdfDmaTransactionGetLength","wdfldr.dll"},
-        {"WdfDmaEnablerGetMaximumLength","wdfldr.dll"},
-        {"WdfDmaEnablerGetMaximumScatterGatherElements","wdfldr.dll"},
-        {"WdfCommonBufferGetAlignedVirtualAddress","wdfldr.dll"},
-        {"WdfCommonBufferGetAlignedLogicalAddress","wdfldr.dll"},
-        {"WdfCommonBufferGetLength","wdfldr.dll"},
+        {"WdfDmaEnablerCreate","wdfldr.sys"},
+        {"WdfDmaTransactionInitialize","wdfldr.sys"},
+        {"WdfDmaTransactionExecute","wdfldr.sys"},
+        {"WdfDmaTransactionRelease","wdfldr.sys"},
+        {"WdfDmaTransactionAllocateResources","wdfldr.sys"},
+        {"WdfDmaTransactionFreeResources","wdfldr.sys"},
+        {"WdfDmaTransactionCancel","wdfldr.sys"},
+        {"WdfDmaTransactionGetDeviceControlBuffer","wdfldr.sys"},
+        {"WdfDmaTransactionGetCurrentScatterGather","wdfldr.sys"},
+        {"WdfDmaTransactionGetLength","wdfldr.sys"},
+        {"WdfDmaEnablerGetMaximumLength","wdfldr.sys"},
+        {"WdfDmaEnablerGetMaximumScatterGatherElements","wdfldr.sys"},
+        {"WdfCommonBufferGetAlignedVirtualAddress","wdfldr.sys"},
+        {"WdfCommonBufferGetAlignedLogicalAddress","wdfldr.sys"},
+        {"WdfCommonBufferGetLength","wdfldr.sys"},
 
         // String
-        {"WdfStringCreate","wdfldr.dll"},{"WdfStringGetUnicodeString","wdfldr.dll"},
-        {"WdfObjectGetUnicodeString","wdfldr.dll"},
+        {"WdfStringCreate","wdfldr.sys"},{"WdfStringGetUnicodeString","wdfldr.sys"},
+        {"WdfObjectGetUnicodeString","wdfldr.sys"},
 
         // Collection
-        {"WdfCollectionCreate","wdfldr.dll"},{"WdfCollectionGetCount","wdfldr.dll"},
-        {"WdfCollectionGetItem","wdfldr.dll"},{"WdfCollectionGetItemPointer","wdfldr.dll"},
-        {"WdfCollectionAdd","wdfldr.dll"},{"WdfCollectionRemove","wdfldr.dll"},
-        {"WdfCollectionRemoveItem","wdfldr.dll"},{"WdfCollectionClear","wdfldr.dll"},
-        {"WdfCollectionFindItem","wdfldr.dll"},
+        {"WdfCollectionCreate","wdfldr.sys"},{"WdfCollectionGetCount","wdfldr.sys"},
+        {"WdfCollectionGetItem","wdfldr.sys"},{"WdfCollectionGetItemPointer","wdfldr.sys"},
+        {"WdfCollectionAdd","wdfldr.sys"},{"WdfCollectionRemove","wdfldr.sys"},
+        {"WdfCollectionRemoveItem","wdfldr.sys"},{"WdfCollectionClear","wdfldr.sys"},
+        {"WdfCollectionFindItem","wdfldr.sys"},
 
         // CmResourceList
-        {"WdfCmResourceListAppendDescriptor","wdfldr.dll"},
-        {"WdfCmResourceListGetCount","wdfldr.dll"},
-        {"WdfCmResourceListGetDescriptor","wdfldr.dll"},
-        {"WdfCmResourceListGetDescriptorByType","wdfldr.dll"},
-        {"WdfCmResourceListRemove","wdfldr.dll"},
-        {"WdfCmResourceListGetDevice","wdfldr.dll"},
+        {"WdfCmResourceListAppendDescriptor","wdfldr.sys"},
+        {"WdfCmResourceListGetCount","wdfldr.sys"},
+        {"WdfCmResourceListGetDescriptor","wdfldr.sys"},
+        {"WdfCmResourceListGetDescriptorByType","wdfldr.sys"},
+        {"WdfCmResourceListRemove","wdfldr.sys"},
+        {"WdfCmResourceListGetDevice","wdfldr.sys"},
 
         // Registry
-        {"WdfRegistryQueryValue","wdfldr.dll"},{"WdfRegistryQueryString","wdfldr.dll"},
-        {"WdfRegistryQueryMultiString","wdfldr.dll"},
-        {"WdfRegistryAssignValue","wdfldr.dll"},{"WdfRegistryAssignString","wdfldr.dll"},
-        {"WdfRegistryAssignMultiString","wdfldr.dll"},
-        {"WdfRegistryOpenKey","wdfldr.dll"},{"WdfRegistryOpenSubKey","wdfldr.dll"},
-        {"WdfRegistryClose","wdfldr.dll"},{"WdfRegistryDeleteValue","wdfldr.dll"},
+        {"WdfRegistryQueryValue","wdfldr.sys"},{"WdfRegistryQueryString","wdfldr.sys"},
+        {"WdfRegistryQueryMultiString","wdfldr.sys"},
+        {"WdfRegistryAssignValue","wdfldr.sys"},{"WdfRegistryAssignString","wdfldr.sys"},
+        {"WdfRegistryAssignMultiString","wdfldr.sys"},
+        {"WdfRegistryOpenKey","wdfldr.sys"},{"WdfRegistryOpenSubKey","wdfldr.sys"},
+        {"WdfRegistryClose","wdfldr.sys"},{"WdfRegistryDeleteValue","wdfldr.sys"},
 
         // Child List
-        {"WdfChildListCreate","wdfldr.dll"},{"WdfChildListGetDevice","wdfldr.dll"},
-        {"WdfChildListInsert","wdfldr.dll"},{"WdfChildListRemove","wdfldr.dll"},
-        {"WdfChildListUpdate","wdfldr.dll"},{"WdfChildListRetrieveDescriptor","wdfldr.dll"},
+        {"WdfChildListCreate","wdfldr.sys"},{"WdfChildListGetDevice","wdfldr.sys"},
+        {"WdfChildListInsert","wdfldr.sys"},{"WdfChildListRemove","wdfldr.sys"},
+        {"WdfChildListUpdate","wdfldr.sys"},{"WdfChildListRetrieveDescriptor","wdfldr.sys"},
 
         // File Object
-        {"WdfFileObjectGetFileName","wdfldr.dll"},{"WdfFileObjectGetFlags","wdfldr.dll"},
-        {"WdfFileObjectGetDevice","wdfldr.dll"},{"WdfFileObjectWdmGetFileObject","wdfldr.dll"},
+        {"WdfFileObjectGetFileName","wdfldr.sys"},{"WdfFileObjectGetFlags","wdfldr.sys"},
+        {"WdfFileObjectGetDevice","wdfldr.sys"},{"WdfFileObjectWdmGetFileObject","wdfldr.sys"},
 
         // Verifier
-        {"WdfVerifierDbgBreakPoint","wdfldr.dll"},{"WdfVerifierKeBugCheckEx","wdfldr.dll"},
-        {"WdfGetTriageInfo","wdfldr.dll"},
-        {"WdfVerifierPrintMemoryLeak","wdfldr.dll"},
-        {"WdfVerifierCheckActiveVerifiers","wdfldr.dll"},
-        {"WdfVerifierDbgBreakPoint","wdfldr.dll"},
+        {"WdfVerifierDbgBreakPoint","wdfldr.sys"},{"WdfVerifierKeBugCheckEx","wdfldr.sys"},
+        {"WdfGetTriageInfo","wdfldr.sys"},
+        {"WdfVerifierPrintMemoryLeak","wdfldr.sys"},
+        {"WdfVerifierCheckActiveVerifiers","wdfldr.sys"},
     };
 
     // Kernel-mode only functions (ntoskrnl.exe)
@@ -649,8 +634,8 @@ public:
         static const std::vector<std::string> prefixes = {
             "Io", "Ke", "Ex", "Mm", "Ob", "Ps", "Zw", "Nt", "Rtl", "Po", "Hal",
             "Se", "Cm", "Bp", "Bug", "Wdf", "Ndis", "StorPort", "Flt", "Wmi",
-            "FsRtl", "Fs", "Cc", "Ldr", "Kf", "Ki", "Ke", "Hal", "IoCall",
-            " READ_", " WRITE_", "RM", "NtQuery", "NtSet", "NtCreate", "NtOpen",
+            "FsRtl", "Fs", "Cc", "Ldr", "Kf", "Ki", "IoCall",
+            "READ_", "WRITE_", "RM", "NtQuery", "NtSet", "NtCreate", "NtOpen",
             "NtClose", "NtRead", "NtWrite", "NtAllocate", "NtFree", "NtDevice",
             "NtQuerySystem", "NtQueryInformation", "NtSetInformation",
             "IoGetCurrentProcess", "IoGetCurrentThread",
@@ -666,23 +651,42 @@ public:
         for (auto& it : st.items) {
             if (it.def.kind != Kind::Func) continue;
 
-            // Already has a DLL mapping from dll_map_ (Win32 enricher)
+            // Already has a DLL mapping from dll_map_ / sdk_lib_imports (Win32 enricher)
             if (!it.def.import_library.empty()) continue;
+
+            // Only attribute kernel-mode / WDK / WDF items here. Running
+            // prefix heuristics over user-mode Win32 functions hijacked
+            // unmapped UM APIs starting with Se*/Po*/Ex*/Io*/Cm*/Nt* into
+            // ntoskrnl.exe.
+            bool is_km_item = it.def.ns.starts_with("Windows.Wdk.") ||
+                              it.def.ns.starts_with("Windows.Win32.Kernel") ||
+                              it.def.source_header.find("\\km\\") != std::string::npos ||
+                              it.def.source_header.find("/km/") != std::string::npos ||
+                              it.def.source_header.find("\\wdf\\") != std::string::npos ||
+                              it.def.source_header.find("/wdf/") != std::string::npos;
+            if (!is_km_item) continue;
 
             bool mapped = false;
 
-            // Check KMDF/WDF functions
-            if (KMDF_DLLS.count(it.def.name)) {
-                it.def.import_library = "wdfldr.dll";
+            // 1. Authoritative WDK km import-lib scan first (real .lib on disk)
+            if (auto kit = st.km_lib_imports.find(it.def.name); kit != st.km_lib_imports.end()) {
+                it.def.import_library = kit->second;
+                if (KMDF_DLLS.count(it.def.name) || it.def.name.starts_with("Wdf"))
+                    it.def.attributes.push_back(make_driver_attr("WdfFunction"));
+                mapped = true;
+            }
+            // 2. Check KMDF/WDF functions
+            else if (KMDF_DLLS.count(it.def.name)) {
+                it.def.import_library = "wdfldr.sys";
                 it.def.attributes.push_back(make_driver_attr("WdfFunction"));
                 mapped = true;
             }
-            // Check ntoskrnl.exe functions
+            // 3. Check ntoskrnl.exe functions
             else if (NTOSKRNL_DLLS.count(it.def.name)) {
                 it.def.import_library = "ntoskrnl.exe";
                 mapped = true;
             }
-            // Check WDK function families not yet in NTOSKRNL_DLLS
+            // 4. Check WDK function families by prefix
             else {
                 std::string dll = resolve_wdk_dll(it.def.name);
                 if (!dll.empty()) {
@@ -691,23 +695,8 @@ public:
                 }
             }
 
-            // Data-driven fallback: the SDK km import-lib scan (symbol ->
-            // "<lib>.lib", populated at startup in main). A FUTURE kernel API
-            // from a brand-new driver library with no prefix rule yet resolves
-            // to the library that actually exports it instead of the blanket
-            // guess below — pure RUN-time data, so a WDK growth spurt never
-            // needs a winversec table edit or rebuild.
-            if (!mapped) {
-                auto kit = st.km_lib_imports.find(it.def.name);
-                if (kit != st.km_lib_imports.end()) {
-                    it.def.import_library = kit->second;
-                    mapped = true;
-                }
-            }
-
-            // Fallback: kernel-namespace functions still unmapped default to
-            // ntoskrnl.exe. Windows.Win32.Kernel.* is kernel-mode surface too
-            // — the same rule cppwinc uses to pick the projection model.
+            // 5. Fallback: kernel-namespace functions still unmapped default to
+            // ntoskrnl.exe.
             if (!mapped && (it.def.ns.starts_with("Windows.Wdk.") ||
                             it.def.ns.starts_with("Windows.Win32.Kernel"))) {
                 it.def.import_library = "ntoskrnl.exe";
@@ -732,20 +721,18 @@ public:
         }
     }
 
-    // Resolve WDK function to its DLL based on name patterns
+    // Resolve WDK function to its kernel module based on name patterns
     std::string resolve_wdk_dll(const std::string& name) {
-        // NDIS functions → ndis.sys (user-mode: ndis.dll)
-        if (name.starts_with("Ndis")) return "ndis.dll";
-        // Storage port → storport.sys (user-mode: storport.dll)
-        if (name.starts_with("Stor")) return "storport.dll";
-        // Filter manager → fltMgr.sys (user-mode: fltmgr.dll)
-        if (name.starts_with("Flt")) return "fltmgr.dll";
-        // WDF functions not in KMDF_DLLS → wdfldr.dll
-        if (name.starts_with("Wdf")) return "wdfldr.dll";
+        // NDIS functions -> ndis.sys
+        if (name.starts_with("Ndis")) return "ndis.sys";
+        // Storage port -> storport.sys
+        if (name.starts_with("Stor")) return "storport.sys";
+        // Filter manager -> fltMgr.sys
+        if (name.starts_with("Flt")) return "fltMgr.sys";
+        // WDF functions not in KMDF_DLLS -> wdfldr.sys
+        if (name.starts_with("Wdf")) return "wdfldr.sys";
         // Common WDF user-mode
         if (name.starts_with("Wudf")) return "wudfhost.exe";
-        // KMDF WDF callbacks
-        if (name.starts_with("Wdf")) return "wdfldr.dll";
 
         // Kernel debug
         if (name.starts_with("Kd") || name.starts_with("Dbg")) return "ntoskrnl.exe";

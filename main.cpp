@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <fstream>
 #include <cstdlib>
+#include <cstring>
 #include <windows.h>
 
 import winversec.types;
@@ -153,11 +154,13 @@ static void usage() {
               << "  -help               Show this help.\n";
 }
 
-// Read an import library (.lib) and record exported symbol -> dll name.
-// Short import entries store null-terminated strings in file order
-// (symbols before the dll name), so symbols accumulate until a
-// "<name>.dll" string appears, then bind to it; __IMPORT_DESCRIPTOR_<X>
-// supplies the fallback. Handles multi-dll umbrella libs.
+// Read an import library (.lib) and record exported CODE symbol -> dll/lib name.
+// Properly parses COFF archive members ("!<arch>\n") and short import objects
+// (IMPORT_OBJECT_HEADER: Sig1==0x0000, Sig2==0xFFFF), keeping only CODE
+// exports (IMPORT_OBJECT_CODE == 0) so static archives, DATA/CONST imports,
+// section names, and internal helper references never pollute the map.
+// Falls back to the legacy string scan only for old long-format import libs
+// that contain __IMPORT_DESCRIPTOR_ without short import headers.
 // When fixed_value is non-empty it is recorded instead of the descriptor's
 // dll name — the SDK scan passes the LIB FILE name ("kernel32.lib") because
 // that is what the downstream linker consumes; descriptor DLLs are often
@@ -169,25 +172,91 @@ static void scan_import_lib(const std::filesystem::path& lib,
     std::error_code ec;
     auto sz = std::filesystem::file_size(lib, ec);
     // Skip implibs/empty/corrupt/absurd files (import libs are KBs-MBs).
-    if (ec || sz < 8 || sz > (64ull << 20)) return;
-    std::vector<char> buf((size_t)sz);
+    if (ec || sz < 68 || sz > (64ull << 20)) return;
+    std::vector<uint8_t> buf((size_t)sz);
     {
         std::ifstream f(lib, std::ios::binary);
-        if (!f.read(buf.data(), (std::streamsize)sz)) return;
+        if (!f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize)sz)) return;
     }
+    if (std::memcmp(buf.data(), "!<arch>\n", 8) != 0) return;
+
+    auto read_u16 = [&](size_t off) -> uint16_t {
+        return uint16_t(buf[off]) | (uint16_t(buf[off + 1]) << 8);
+    };
+    auto undecorate_sym = [](std::string sym, uint16_t name_type) -> std::string {
+        // IMPORT_OBJECT_NAME_NOPREFIX (2) or IMPORT_OBJECT_NAME_UNDECORATE (3):
+        // strip leading '_', '@', or '?' (x86 cdecl/stdcall/fastcall) and
+        // trailing '@<bytes>' for UNDECORATE.
+        if (name_type == 2 || name_type == 3) {
+            if (!sym.empty() && (sym[0] == '_' || sym[0] == '@' || sym[0] == '?'))
+                sym.erase(0, 1);
+            if (name_type == 3) {
+                auto at = sym.find('@');
+                if (at != std::string::npos) sym.erase(at);
+            }
+        }
+        return sym;
+    };
+
+    size_t pos = 8;
+    size_t n = buf.size();
+    bool saw_short_import = false;
+    while (pos + 60 <= n) {
+        if (buf[pos + 58] != '`' || buf[pos + 59] != '\n') break;
+        // Parse decimal member size (bytes 48..57)
+        size_t msize = 0;
+        bool valid_sz = false;
+        for (size_t k = 48; k < 58; ++k) {
+            uint8_t ch = buf[pos + k];
+            if (ch >= '0' && ch <= '9') { msize = msize * 10 + (ch - '0'); valid_sz = true; }
+            else if (ch != ' ') { valid_sz = false; break; }
+        }
+        if (!valid_sz) break;
+        size_t body = pos + 60;
+        size_t body_end = body + msize;
+        if (body_end > n) break;
+
+        if (msize >= 22) {
+            uint16_t sig1 = read_u16(body);
+            uint16_t sig2 = read_u16(body + 2);
+            if (sig1 == 0x0000 && sig2 == 0xFFFF) {
+                saw_short_import = true;
+                uint16_t type_bits = read_u16(body + 18);
+                uint16_t imp_type  = type_bits & 0x3u;        // 0 = CODE, 1 = DATA, 2 = CONST
+                uint16_t name_type = (type_bits >> 2) & 0x7u; // 0 = ORDINAL, 1 = NAME, 2 = NOPREFIX, 3 = UNDECORATE
+                if (imp_type == 0) {
+                    // Null-terminated symbol name followed by null-terminated DLL name
+                    size_t s_start = body + 20;
+                    size_t s_end = s_start;
+                    while (s_end < body_end && buf[s_end] != 0) ++s_end;
+                    size_t d_start = s_end + 1;
+                    size_t d_end = d_start;
+                    while (d_end < body_end && buf[d_end] != 0) ++d_end;
+                    if (s_end > s_start && d_end > d_start) {
+                        std::string sym(reinterpret_cast<const char*>(buf.data() + s_start), s_end - s_start);
+                        std::string dll(reinterpret_cast<const char*>(buf.data() + d_start), d_end - d_start);
+                        sym = undecorate_sym(std::move(sym), name_type);
+                        // Skip C++ mangled names (starting with '?') and internal linker symbols
+                        if (!sym.empty() && sym[0] != '?' &&
+                            sym.rfind("__imp_", 0) != 0 && sym.rfind("__NULL_IMPORT", 0) != 0 &&
+                            sym.rfind("__IMPORT_DESCRIPTOR_", 0) != 0) {
+                            std::string const& val = !fixed_value.empty() ? fixed_value : dll;
+                            if (!val.empty() && !out.contains(sym))
+                                out.emplace(std::move(sym), val);
+                        }
+                    }
+                }
+            }
+        }
+        pos = body_end + (msize & 1u);
+    }
+
+    if (saw_short_import) return;
+
+    // Legacy fallback for non-short-import (long-format) import libraries only.
     std::vector<std::string> pend;
     std::string cur_dll;
     std::string fallback_dll;
-    // Import evidence: at least one "<name>.dll" string or
-    // __IMPORT_DESCRIPTOR_<mod> member must have been seen in this file
-    // before any symbol is attributed to it. Static archives (libucrt.lib,
-    // libcmt.lib, muiload.lib, wiautil.lib, htmlhelp.lib) contain none of
-    // either yet are full of identifier strings they merely *reference*
-    // (CRT names, strsafe inlines compiled into a helper object, ...);
-    // without this gate the final flush below bound every such identifier
-    // to the lib FILE name and static libs out-competed the real import
-    // libs (libucrt.lib stole CRT rows from ucrt.lib, muiload.lib/wiautil.lib
-    // became "providers" of StringCch*). First-wins then made it stick.
     bool saw_import = false;
     auto flush = [&](std::string const& dll) {
         std::string const& value = !fixed_value.empty() ? fixed_value : dll;
@@ -206,16 +275,6 @@ static void scan_import_lib(const std::filesystem::path& lib,
                 return false;
         return true;
     };
-    // A DLL module basename, as it appears before the ".dll" suffix. Unlike
-    // is_ident this MUST accept '.' and '-': real DLL names are frequently
-    // multi-segment ("Microsoft.WindowsAppRuntime.Bootstrap.dll", the WASDK
-    // bootstrap) or api-set shims ("api-ms-win-core-com-l1-1-0.dll"). Using
-    // is_ident here meant neither cur_dll nor fallback_dll was ever set for
-    // them, so the final flush("") attributed ZERO symbols: the winmd lost
-    // the ImportLibrary attribution and the downstream projection emitted an
-    // empty inline stub instead of a real extern — MddBootstrapInitialize2
-    // compiled to `return {};`, the bootstrap never ran, and every
-    // unpackaged WinUI app died with REGDB_E_CLASSNOTREG (0x80040154).
     auto is_dll_basename = [](std::string const& s) {
         if (s.empty() || s.size() > 240) return false;
         if (!((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z') ||
@@ -230,13 +289,11 @@ static void scan_import_lib(const std::filesystem::path& lib,
     size_t i = 0;
     while (i < buf.size())
     {
-        while (i < buf.size() && (unsigned char)buf[i] < 32) ++i;
+        while (i < buf.size() && buf[i] < 32) ++i;
         size_t start = i;
-        while (i < buf.size() && (unsigned char)buf[i] >= 32 && (unsigned char)buf[i] < 127) ++i;
-        // Bytes >= 0x7F are neither gap nor printable: must advance or the
-        // outer loop spins on the same index forever.
+        while (i < buf.size() && buf[i] >= 32 && buf[i] < 127) ++i;
         if (i == start) { ++i; continue; }
-        std::string s(buf.begin() + start, buf.begin() + i);
+        std::string s(reinterpret_cast<const char*>(buf.data() + start), i - start);
         if (s.size() > 4 && s.size() < 300)
         {
             std::string low = s;
@@ -250,10 +307,6 @@ static void scan_import_lib(const std::filesystem::path& lib,
             static const std::string desc = "__IMPORT_DESCRIPTOR_";
             if (s.rfind(desc, 0) == 0)
             {
-                // Evidence even when the module name is an api-set
-                // ("api-ms-win-crt-stdio-l1-1-0" carries hyphens and
-                // fails is_ident below, but the descriptor proves an
-                // import object: ucrt.lib is exactly this shape).
                 saw_import = true;
                 std::string mod = s.substr(desc.size());
                 if (is_dll_basename(mod) && fallback_dll.empty()) fallback_dll = mod + ".dll";
@@ -564,25 +617,76 @@ int main(int argc, char* argv[]) {
     // scan order keeps first-wins resolution deterministic across machines.
     {
         namespace fs3 = std::filesystem;
+        auto lower_str = [](std::string s) {
+            for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+            return s;
+        };
+        // Tiered priority for SDK import libraries:
+        //   Tier 0: canonical core Win32 / WDK import libs
+        //   Tier 1: normal standalone domain import libs
+        //   Tier 2: umbrella / headless / enclave / downlevel / apiset libs
+        // Without tiering, alphabetical order puts OneCore.Lib before
+        // kernel32.Lib / User32.Lib / WS2_32.Lib / winhttp.lib / shell32.lib,
+        // and windowscoreheadless.Lib before winhttp.lib, stealing thousands
+        // of Win32 symbols away from their real import libraries.
+        static const std::unordered_set<std::string> core_libs = {
+            "kernel32.lib", "user32.lib", "gdi32.lib", "advapi32.lib",
+            "ole32.lib", "oleaut32.lib", "combase.lib", "shell32.lib",
+            "shlwapi.lib", "shcore.lib", "ws2_32.lib", "ntdll.lib",
+            "ucrt.lib", "rpcrt4.lib", "crypt32.lib", "bcrypt.lib",
+            "ncrypt.lib", "winhttp.lib", "wininet.lib", "secur32.lib",
+            "setupapi.lib", "cfgmgr32.lib", "iphlpapi.lib", "dbghelp.lib",
+            "psapi.lib", "version.lib", "winmm.lib", "winspool.lib",
+            "comctl32.lib", "comdlg32.lib", "d3d11.lib", "d3d12.lib",
+            "dxgi.lib", "d2d1.lib", "dwrite.lib", "mfplat.lib", "mf.lib",
+            "evr.lib", "propsys.lib", "userenv.lib", "mpr.lib",
+            "dnsapi.lib", "wlanapi.lib", "opengl32.lib", "wintrust.lib",
+            "msi.lib", "runtimeobject.lib", "wsock32.lib", "mswsock.lib",
+            "ntoskrnl.lib", "hal.lib", "ndis.lib", "fltmgr.lib",
+            "storport.lib", "wdfldr.lib", "wdmsec.lib", "ksecdd.lib",
+            "netio.lib", "fwpkclnt.lib",
+        };
+        auto lib_tier = [&](std::string const& low_name) -> int {
+            if (core_libs.contains(low_name)) return 0;
+            if (low_name.rfind("onecore", 0) == 0 ||
+                low_name.rfind("mincore", 0) == 0 ||
+                low_name.rfind("windowsapp", 0) == 0 ||
+                low_name.rfind("windowscoreheadless", 0) == 0 ||
+                low_name.rfind("nanocore", 0) == 0 ||
+                low_name.rfind("api-ms-win-", 0) == 0 ||
+                low_name.rfind("ext-ms-win-", 0) == 0 ||
+                low_name == "vertdll.lib" ||
+                low_name.find("_apiset.") != std::string::npos ||
+                low_name.find("_downlevel.") != std::string::npos)
+                return 2;
+            return 1;
+        };
+        auto is_debug_crt_lib = [](std::string const& low_name) -> bool {
+            return low_name == "ucrtd.lib" || low_name == "libucrtd.lib" ||
+                   low_name == "msvcrtd.lib" || low_name == "vcruntimed.lib" ||
+                   low_name == "msvcprtd.lib";
+        };
         auto scan_dir = [&](fs3::path const& dir, auto& map, char const* tag)
         {
             std::error_code ec;
             if (!fs3::is_directory(dir, ec)) return;
-            std::vector<fs3::path> libs;
+            std::vector<std::pair<fs3::path, std::string>> libs;
             for (auto const& e : fs3::directory_iterator(dir, ec))
             {
                 if (!e.is_regular_file(ec)) continue;
-                // Case-insensitive: the SDK ships both spellings
-                // (rpcrt4.lib AND RpcRT4.Lib) and a case-sensitive
-                // comparison silently skipped the CamelCase ones — taking
-                // their symbols' attribution away entirely.
-                std::string ext = e.path().extension().string();
-                for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
-                if (ext == ".lib") libs.push_back(e.path());
+                std::string ext = lower_str(e.path().extension().string());
+                if (ext != ".lib") continue;
+                std::string low_name = lower_str(e.path().filename().string());
+                if (is_debug_crt_lib(low_name)) continue;
+                libs.emplace_back(e.path(), std::move(low_name));
             }
-            std::sort(libs.begin(), libs.end());
-            for (auto const& p : libs)
-                scan_import_lib(p, map, p.filename().string());
+            std::sort(libs.begin(), libs.end(), [&](auto const& a, auto const& b) {
+                int ta = lib_tier(a.second), tb = lib_tier(b.second);
+                if (ta != tb) return ta < tb;
+                return a.second < b.second;
+            });
+            for (auto const& [p, low_name] : libs)
+                scan_import_lib(p, map, low_name);
             if (verbose)
                 std::cout << "scanned SDK " << tag << " libs: " << libs.size()
                           << " files, " << map.size() << " symbols\n";

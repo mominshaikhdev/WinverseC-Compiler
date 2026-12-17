@@ -309,6 +309,8 @@ struct FuncMacro {
     std::string name;
     std::vector<std::string> params;
     std::string value_text;
+    std::string ns;
+    std::string header;
 };
 
 struct State {

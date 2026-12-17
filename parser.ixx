@@ -225,7 +225,7 @@ public:
                     if (!f.is_open()) continue;
                     std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 
-                    std::vector<bool> ifdef_stack;
+                    std::vector<IfFrame> ifdef_stack;
                     bool active = true;
                     std::vector<Item> local_items;
                     std::set<std::string> local_nss;
@@ -311,9 +311,14 @@ private:
 
     // main parse loop
 
+    struct IfFrame {
+        bool parent_active = true;
+        bool branch_taken = false;
+    };
+
     void parse_file(std::string_view src, const std::string& filename,
                     Preprocessor& pp, SalParser& sal,
-                    std::vector<bool>& ifdef_stack, bool& active,
+                    std::vector<IfFrame>& ifdef_stack, bool& active,
                     std::vector<Item>& items, std::set<std::string>& nss,
                     size_t& types_out, size_t& funcs_out) {
         size_t pos = 0;
@@ -355,10 +360,10 @@ private:
             if (!active) {
                 if (c == '#') {
                     auto line_start = pos + 1;
-                    auto line_end = src.find('\n', line_start);
-                    if (line_end == std::string_view::npos) line_end = src.size();
-                    handle_pp(src.substr(line_start, line_end - line_start), pp, ifdef_stack, active, filename);
-                    skip_to_eol(src, pos);
+                    size_t dir_end = line_start;
+                    auto directive = join_continued(src, line_start, dir_end);
+                    handle_pp(directive, pp, ifdef_stack, active, filename);
+                    pos = dir_end;
                     continue;
                 }
                 skip_to_eol(src, pos);
@@ -766,7 +771,8 @@ private:
                         if (tok.empty()) break;
                         skip_ws(src, look);
                         // another identifier follows -> `tok` was a macro
-                        if (look < src.size() &&                            (std::isalpha((unsigned char)src[look]) || src[look] == '_')) {
+                        if (look < src.size() &&
+                            (std::isalpha((unsigned char)src[look]) || src[look] == '_')) {
                             p = look;
                             continue;
                         }
@@ -840,7 +846,7 @@ private:
             }
 
             if (active && match_w(src, pos, "DEFINE_DEVOPGUID")) {
-                pos += 17; skip_ws(src, pos);
+                pos += 16; skip_ws(src, pos);
                 if (pos < src.size() && src[pos] == '(') { skip_balanced(src, pos, '(', ')'); }
                 skip_ws(src, pos);
                 if (pos < src.size() && src[pos] == ';') ++pos;
@@ -859,7 +865,7 @@ private:
     // preprocessor handling
 
     void handle_pp(std::string_view directive, Preprocessor& pp,
-                   std::vector<bool>& ifdef_stack, bool& active,
+                   std::vector<IfFrame>& ifdef_stack, bool& active,
                    const std::string& file) {
         auto t = tr(directive);
         if (t.starts_with("include")) return;
@@ -906,13 +912,24 @@ private:
                         }
                         std::string mbody(after.substr(close + 1));
                         std::string mname(after.substr(0, ni));
+                        // Strip /* ... */ and // comments from macro body so
+                        // trailing comments never break constant evaluation or
+                        // macro projection.
+                        for (std::size_t cp = mbody.find("/*");
+                             cp != std::string::npos; cp = mbody.find("/*")) {
+                            auto ce = mbody.find("*/", cp + 2);
+                            if (ce == std::string::npos) { mbody.erase(cp); break; }
+                            mbody.erase(cp, ce + 2 - cp);
+                        }
+                        if (auto cs = mbody.find("//"); cs != std::string::npos) mbody.erase(cs);
                         mbody = std::string(tr(mbody));
                         // Also record globally: the merged evaluation table
                         // is rebuilt in the enricher from State, and a copy
                         // of this preprocessor cannot carry the macro there.
+                        std::string mns = (!mname.empty() && mname[0] != '_') ? map_ns(file) : std::string{};
                         {
                             std::lock_guard<std::mutex> lk(g_define_record_mtx);
-                            pp.st.func_macros.push_back({ mname, mparams, mbody });
+                            pp.st.func_macros.push_back({ mname, mparams, mbody, std::move(mns), file });
                         }
                         pp.set_function_macro(mname, std::move(mparams), mbody);
                         return;
@@ -955,25 +972,18 @@ private:
                             pp.st.irp_mj_consts.push_back({ std::string(nm), code });
                         }
                     }
-                    // Every other object-like #define is a candidate
-                    // public Win32/WDK constant — GENERIC_READ, KEY_READ,
-                    // WM_DESTROY, WS_OVERLAPPEDWINDOW, the predefined HKEY_*
-                    // roots. Attribute each to the defining header's
-                    // namespace and record the RAW value: evaluation is
-                    // deferred to enrichment (per-file preprocessor copies
-                    // cannot resolve value chains across headers). Skip
-                    // internal (leading '_') and function-like names, plus
-                    // the specialized captures above.
-                    if (!nm.empty() && nm[0] != '_' &&
+                    // Record object-like #define constants for deferred
+                    // evaluation in enrich.ixx. Leading-'_' helper macros are
+                    // recorded with an empty namespace so they populate the
+                    // merged evaluation table (allowing public constants that
+                    // reference internal helpers to resolve) without being
+                    // emitted into the winmd.
+                    if (!nm.empty() &&
                         nm.find('(') == std::string_view::npos &&
                         nm.find(')') == std::string_view::npos &&
                         !nm.starts_with("IOCTL_") && !nm.starts_with("FSCTL_") &&
                         !nm.starts_with("IRP_MJ_")) {
                         std::string vtext(val);
-                        // Strip /* ... */ and // comments — SDK values carry
-                        // trailing explanations whose text often contains '|'
-                        // (WS_CAPTION = 0x00C00000L /* WS_BORDER | WS_DLGFRAME */
-                        // split at the comment's pipe and failed to evaluate).
                         for (std::size_t cp = vtext.find("/*");
                              cp != std::string::npos; cp = vtext.find("/*")) {
                             auto ce = vtext.find("*/", cp + 2);
@@ -981,15 +991,12 @@ private:
                             vtext.erase(cp, ce + 2 - cp);
                         }
                         if (auto cs = vtext.find("//"); cs != std::string::npos) vtext.erase(cs);
-                        // A tab-split value keeps its leading/trailing tabs
-                        // (`#define ED_TCD_TRANSPARENCY\t\tED_BASE+439L\t// ..`
-                        // -> "\t\tED_BASE+439L"); eval_macro_int does not skip
-                        // tabs, so eval failed and materialize_int_consts
-                        // silently DROPPED the constant. Trim like every other
-                        // captured text.
                         vtext = std::string(tr(vtext));
-                        std::lock_guard<std::mutex> lk(g_define_record_mtx);
-                        pp.st.int_consts.push_back({ std::string(nm), 0, map_ns(file), file, std::move(vtext) });
+                        if (!vtext.empty()) {
+                            std::string const_ns = (nm[0] == '_') ? std::string{} : map_ns(file);
+                            std::lock_guard<std::mutex> lk(g_define_record_mtx);
+                            pp.st.int_consts.push_back({ std::string(nm), 0, std::move(const_ns), file, std::move(vtext) });
+                        }
                     }
                 }
             } else if (!after.empty()) {
@@ -1003,33 +1010,41 @@ private:
                 pp.undefine(tr(t.substr(5)));
             }
         } else if (t.starts_with("ifdef")) {
-            ifdef_stack.push_back(active);
-            active = active && pp.eval_ifdef(tr(t.substr(5)));
+            bool cond = active && pp.eval_ifdef(tr(t.substr(5)));
+            ifdef_stack.push_back({ active, cond });
+            active = cond;
         } else if (t.starts_with("ifndef")) {
-            ifdef_stack.push_back(active);
-            active = active && !pp.eval_ifdef(tr(t.substr(6)));
-        } else if (t.starts_with("if ")) {
-            ifdef_stack.push_back(active);
-            active = active && pp.eval_if(tr(t.substr(3)));
-        } else if (t.starts_with("if\t")) {
-            ifdef_stack.push_back(active);
-            active = active && pp.eval_if(tr(t.substr(3)));
-        } else if (t.starts_with("if(")) {
-            ifdef_stack.push_back(active);
-            active = active && pp.eval_if(tr(t.substr(2)));
+            bool cond = active && !pp.eval_ifdef(tr(t.substr(6)));
+            ifdef_stack.push_back({ active, cond });
+            active = cond;
+        } else if (t.starts_with("if ") || t.starts_with("if\t") || t.starts_with("if(")) {
+            auto expr = t.starts_with("if(") ? tr(t.substr(2)) : tr(t.substr(3));
+            bool cond = active && pp.eval_if(expr);
+            ifdef_stack.push_back({ active, cond });
+            active = cond;
         } else if (t.starts_with("elif")) {
             if (!ifdef_stack.empty()) {
-                auto prev = ifdef_stack.back();
-                active = prev && !active && pp.eval_if(tr(t.substr(4)));
+                auto& fr = ifdef_stack.back();
+                if (fr.parent_active && !fr.branch_taken && pp.eval_if(tr(t.substr(4)))) {
+                    fr.branch_taken = true;
+                    active = true;
+                } else {
+                    active = false;
+                }
             }
         } else if (t.starts_with("else")) {
             if (!ifdef_stack.empty()) {
-                auto prev = ifdef_stack.back();
-                active = prev && !active;
+                auto& fr = ifdef_stack.back();
+                if (fr.parent_active && !fr.branch_taken) {
+                    fr.branch_taken = true;
+                    active = true;
+                } else {
+                    active = false;
+                }
             }
         } else if (t.starts_with("endif")) {
             if (!ifdef_stack.empty()) {
-                active = ifdef_stack.back();
+                active = ifdef_stack.back().parent_active;
                 ifdef_stack.pop_back();
             }
         }
@@ -1190,7 +1205,9 @@ private:
         //     typedef _Null_terminated_ CONST WCHAR *LPCWCH, *PCWCH;
         // The old code bailed at the comma and dropped every declarator
         // after the first, so LPCWCH/PCWCH/LPCCH... never became aliases,
-        // resolve_alias_chain failed, and every param typed with them        // degraded to an opaque System.Object signature (void* in C++,        // const lost). Record each declarator with its own pointer depth.
+        // resolve_alias_chain failed, and every param typed with them
+        // degraded to an opaque System.Object signature (void* in C++,
+        // const lost). Record each declarator with its own pointer depth.
         static const std::set<std::string_view> cxx_kw2 = {
             "void","char","short","int","long","float","double","signed","unsigned",
             "bool","struct","class","union","enum","const","volatile","typedef",
@@ -1312,7 +1329,7 @@ private:
 
         size_t kw_start = pos;
         if (match_w(src, pos, "struct")) { pos += 6; }
-        else if (match_w(src, pos, "union")) { pos += 6; }
+        else if (match_w(src, pos, "union")) { pos += 5; }
         skip_ws(src, pos);
 
         skip_decl_specifiers(src, pos);
@@ -1804,6 +1821,7 @@ private:
             TDef td; td.kind = Kind::Enum; td.ns = ns; td.name = name; td.attr = TA::Pub;
             td.source_header = file;
             int64_t val = 0;
+            std::unordered_map<std::string, int64_t> enum_vals;
             size_t iter = 0;
             while (pos < src.size() && src[pos] != '}') {
                 if (++iter > BODY_ITER_LIMIT) break;
@@ -1826,8 +1844,9 @@ private:
                 skip_ws(src, pos);
                 if (pos < src.size() && src[pos] == '=') {
                     ++pos; skip_ws(src, pos);
-                    val = read_const_expr(src, pos);
+                    val = read_const_expr(src, pos, pp, enum_vals);
                 }
+                enum_vals[std::string(mname)] = val;
                 // Trailing member comments holding commas: d3d12umddi.h ends
                 // its last enumerator with no comma and a comment,
                 //     D3D12DDI_STATIC_BORDER_COLOR_OPAQUE_WHITE_UINT  // 1u,1u,1u,1u
@@ -2031,7 +2050,7 @@ private:
     // Skip # preprocessor lines, properly evaluating #ifdef/#ifndef/#if/#else/#endif nesting
     void skip_pp_lines(std::string_view src, size_t& pos, Preprocessor& pp) {
         // Track nested ifdef blocks — fresh state per call, not shared across calls
-        std::vector<bool> local_ifdef_stack;
+        std::vector<IfFrame> local_ifdef_stack;
         bool local_active = true;
         for (int guard = 0; guard < 20; ++guard) {
             skip_ws(src, pos);
@@ -2043,37 +2062,51 @@ private:
             auto t = tr(directive);
 
             if (t.starts_with("ifdef")) {
-                local_ifdef_stack.push_back(local_active);
-                local_active = local_active && pp.eval_ifdef(tr(t.substr(5)));
+                bool cond = local_active && pp.eval_ifdef(tr(t.substr(5)));
+                local_ifdef_stack.push_back({ local_active, cond });
+                local_active = cond;
                 pos = dir_end;
                 continue;
             } else if (t.starts_with("ifndef")) {
-                local_ifdef_stack.push_back(local_active);
-                local_active = local_active && !pp.eval_ifdef(tr(t.substr(6)));
+                bool cond = local_active && !pp.eval_ifdef(tr(t.substr(6)));
+                local_ifdef_stack.push_back({ local_active, cond });
+                local_active = cond;
                 pos = dir_end;
                 continue;
-            } else if (t.starts_with("if ")) {
-                local_ifdef_stack.push_back(local_active);
-                local_active = local_active && pp.eval_if(tr(t.substr(3)));
+            } else if (t.starts_with("if ") || t.starts_with("if\t") || t.starts_with("if(")) {
+                auto expr = t.starts_with("if(") ? tr(t.substr(2)) : tr(t.substr(3));
+                bool cond = local_active && pp.eval_if(expr);
+                local_ifdef_stack.push_back({ local_active, cond });
+                local_active = cond;
                 pos = dir_end;
                 continue;
             } else if (t.starts_with("elif")) {
                 if (!local_ifdef_stack.empty()) {
-                    auto prev = local_ifdef_stack.back();
-                    local_active = prev && !local_active && pp.eval_if(tr(t.substr(4)));
+                    auto& fr = local_ifdef_stack.back();
+                    if (fr.parent_active && !fr.branch_taken && pp.eval_if(tr(t.substr(4)))) {
+                        fr.branch_taken = true;
+                        local_active = true;
+                    } else {
+                        local_active = false;
+                    }
                 }
                 pos = dir_end;
                 continue;
             } else if (t.starts_with("else")) {
                 if (!local_ifdef_stack.empty()) {
-                    auto prev = local_ifdef_stack.back();
-                    local_active = prev && !local_active;
+                    auto& fr = local_ifdef_stack.back();
+                    if (fr.parent_active && !fr.branch_taken) {
+                        fr.branch_taken = true;
+                        local_active = true;
+                    } else {
+                        local_active = false;
+                    }
                 }
                 pos = dir_end;
                 continue;
             } else if (t.starts_with("endif")) {
                 if (!local_ifdef_stack.empty()) {
-                    local_active = local_ifdef_stack.back();
+                    local_active = local_ifdef_stack.back().parent_active;
                     local_ifdef_stack.pop_back();
                 }
                 pos = dir_end;
@@ -2280,7 +2313,7 @@ private:
             if (match_w(src, pos, "const")) { pos += 5; skip_ws(src, pos); continue; }
             if (match_w(src, pos, "volatile")) { pos += 8; skip_ws(src, pos); continue; }
             if (match_w(src, pos, "__attribute__")) {
-                pos += 12; skip_ws(src, pos);
+                pos += 13; skip_ws(src, pos);
                 if (pos < src.size() && src[pos] == '(') skip_balanced(src, pos, '(', ')');
                 skip_ws(src, pos); continue;
             }
@@ -3098,63 +3131,90 @@ private:
         return r;
     }
 
-    // expression reader
-
-    int64_t read_const_expr(std::string_view src, size_t& pos) {
+    // expression reader for enum member initializers: handles full C
+    // constant expressions ((1 << 4), A | B, ~0, (DWORD)0x80000000,
+    // prior enum member references, hex/dec/char literals, macros).
+    int64_t read_const_expr(std::string_view src, size_t& pos, const Preprocessor& pp,
+                            const std::unordered_map<std::string, int64_t>& enum_vals) {
         skip_ws(src, pos);
         if (pos >= src.size()) return 0;
 
-        if (src[pos] == '(') {
-            skip_balanced(src, pos, '(', ')');
-            return 0;
-        }
-        if (src[pos] == '"') {
-            skip_string_literal(src, pos);
-            return 0;
-        }
-        if (src[pos] == '\'') {
-            skip_char_literal(src, pos);
-            return 0;
-        }
-        if (src[pos] == '-' || src[pos] == '+') {
-            bool negate = (src[pos] == '-');
+        // Collect the raw initializer expression up to top-level ',' / '}' / ';'
+        std::string expr;
+        int depth = 0;
+        while (pos < src.size()) {
+            char c = src[pos];
+            if (depth == 0 && (c == ',' || c == '}' || c == ';')) break;
+            if (c == '/' && pos + 1 < src.size() && src[pos + 1] == '/') {
+                pos += 2;
+                while (pos < src.size() && src[pos] != '\n') ++pos;
+                continue;
+            }
+            if (c == '/' && pos + 1 < src.size() && src[pos + 1] == '*') {
+                pos += 2;
+                skip_block_comment(src, pos);
+                expr.push_back(' ');
+                continue;
+            }
+            if (c == '\'') {
+                // Single-char or multi-char (FourCC) literal
+                size_t cs = pos;
+                skip_char_literal(src, pos);
+                if (pos > cs + 2) {
+                    uint64_t cv = 0;
+                    for (size_t k = cs + 1; k + 1 < pos; ++k) {
+                        if (src[k] == '\\' && k + 2 < pos) { ++k; }
+                        cv = (cv << 8) | (uint8_t)src[k];
+                    }
+                    expr += std::to_string(cv);
+                } else {
+                    expr += "0";
+                }
+                continue;
+            }
+            if (c == '"') {
+                skip_string_literal(src, pos);
+                expr += "0";
+                continue;
+            }
+            if (c == '(' || c == '[' || c == '{') ++depth;
+            else if (c == ')' || c == ']' || c == '}') { if (depth > 0) --depth; else break; }
+            expr.push_back(c);
             ++pos;
-            skip_ws(src, pos);
-            int64_t v = read_const_expr(src, pos);
-            return negate ? -v : v;
         }
-        if (match_w(src, pos, "sizeof")) {
-            pos += 6;
-            skip_ws(src, pos);
-            if (pos < src.size() && src[pos] == '(') skip_balanced(src, pos, '(', ')');
-            return 0;
+
+        // Substitute any previously declared enumerators in this enum so
+        // expressions like `FLAG_ALL = FLAG_A | FLAG_B` or `NEXT = PREV + 1`
+        // evaluate accurately.
+        if (!enum_vals.empty()) {
+            std::string subst;
+            subst.reserve(expr.size());
+            for (size_t i = 0; i < expr.size();) {
+                if (std::isalpha((unsigned char)expr[i]) || expr[i] == '_') {
+                    size_t s = i;
+                    while (i < expr.size() && (std::isalnum((unsigned char)expr[i]) || expr[i] == '_')) ++i;
+                    std::string tok = expr.substr(s, i - s);
+                    if (auto it = enum_vals.find(tok); it != enum_vals.end()) {
+                        subst += std::to_string(it->second);
+                    } else if (tok == "TRUE") {
+                        subst += "1";
+                    } else if (tok == "FALSE" || tok == "NULL") {
+                        subst += "0";
+                    } else {
+                        subst += tok;
+                    }
+                } else {
+                    subst.push_back(expr[i++]);
+                }
+            }
+            expr = std::move(subst);
         }
-        if (match_w(src, pos, "TRUE")) { pos += 4; return 1; }
-        if (match_w(src, pos, "FALSE")) { pos += 5; return 0; }
-        if (match_w(src, pos, "NULL")) { pos += 4; return 0; }
-        if (match_w(src, pos, "0x") || match_w(src, pos, "0X")) {
-            pos += 2;
-            size_t start = pos;
-            while (pos < src.size() && std::isxdigit((unsigned char)src[pos])) ++pos;
-            auto hex = src.substr(start, pos - start);
-            try { return std::stoll(std::string(hex), nullptr, 16); } catch (...) { return 0; }
+
+        uint64_t out = 0;
+        if (pp.eval_macro_int(expr, out)) {
+            return static_cast<int64_t>(out);
         }
-        if (src[pos] == '0' && pos + 1 < src.size() && (src[pos + 1] == 'x' || src[pos + 1] == 'X')) {
-            pos += 2;
-            size_t start = pos;
-            while (pos < src.size() && std::isxdigit((unsigned char)src[pos])) ++pos;
-            auto hex = src.substr(start, pos - start);
-            try { return std::stoll(std::string(hex), nullptr, 16); } catch (...) { return 0; }
-        }
-        size_t start = pos;
-        if (pos < src.size() && src[pos] == '-') ++pos;
-        while (pos < src.size() && std::isdigit((unsigned char)src[pos])) ++pos;
-        auto dec = src.substr(start, pos - start);
-        if (dec.empty() || dec == "-") {
-            auto id = read_ident(src, pos);
-            return 0;
-        }
-        try { return std::stoll(std::string(dec)); } catch (...) { return 0; }
+        return 0;
     }
 
     // skippers
@@ -3321,7 +3381,7 @@ private:
             }
 
             if (match_w(src, pos, "__attribute__")) {
-                pos += 12; skip_ws(src, pos);
+                pos += 13; skip_ws(src, pos);
                 if (pos < src.size() && src[pos] == '(') skip_balanced(src, pos, '(', ')');
             } else if (match_w(src, pos, "__declspec")) {
                 pos += 10; skip_ws(src, pos);
@@ -3347,13 +3407,13 @@ private:
                     }
                 }
             } else if (match_w(src, pos, "__annotation")) {
-                pos += 11; skip_ws(src, pos);
+                pos += 12; skip_ws(src, pos);
                 if (pos < src.size() && src[pos] == '(') skip_balanced(src, pos, '(', ')');
             } else if (match_w(src, pos, "__pragma")) {
                 pos += 8; skip_ws(src, pos);
                 if (pos < src.size() && src[pos] == '(') skip_balanced(src, pos, '(', ')');
             } else if (match_w(src, pos, "__attribute")) {
-                pos += 10; skip_ws(src, pos);
+                pos += 11; skip_ws(src, pos);
                 if (pos < src.size() && src[pos] == '(') skip_balanced(src, pos, '(', ')');
             } else if (match_w(src, pos, "__extension__")) {
                 pos += 13;
@@ -3501,7 +3561,7 @@ private:
             else if (match_w(src, pos, "APIENTRY"))         { pos += 8; }
             else if (match_w(src, pos, "NTAPI"))            { pos += 5; }
             else if (match_w(src, pos, "CALLBACK"))         { pos += 8; }
-            else if (match_w(src, pos, "U_CALLCONV"))       { pos += 11; }
+            else if (match_w(src, pos, "U_CALLCONV"))       { pos += 10; }
             else if (match_w(src, pos, "U_EXPORT2"))        { pos += 9; }
             else if (match_w(src, pos, "U_CDECL"))          { pos += 7; }
             // oprghdlr.h: `#define EXPORT __cdecl` sits between the
@@ -3509,7 +3569,7 @@ private:
             // ACPI_OP_REGION_CALLBACK(...)`); without this the macro
             // becomes the alias name and the real callback is swallowed.
             else if (match_w(src, pos, "EXPORT"))           { pos += 6; }
-            else if (match_w(src, pos, "STDMETHODCALLTYPE")){ pos += 18; }
+            else if (match_w(src, pos, "STDMETHODCALLTYPE")){ pos += 17; }
             else if (match_w(src, pos, "__stdcall"))        { pos += 9; }
             else if (match_w(src, pos, "__cdecl"))          { pos += 7; }
             else if (match_w(src, pos, "__fastcall"))       { pos += 10; }
@@ -3534,7 +3594,7 @@ private:
             else if (match_w(src, pos, "inline"))           { pos += 6; }
             else if (match_w(src, pos, "DEPRECATED"))       { pos += 10; }
             else if (match_w(src, pos, "__RPC_USER"))       { pos += 10; }
-            else if (match_w(src, pos, "__RPC_API"))        { pos += 10; }
+            else if (match_w(src, pos, "__RPC_API"))        { pos += 9; }
             else if (match_w(src, pos, "__RPC_STUB"))       { pos += 10; }
             else if (match_w(src, pos, "RPC_ENTRY"))        { pos += 9; }
             else if (match_w(src, pos, "RPCRTAPI"))         { pos += 8; }
@@ -3684,8 +3744,7 @@ private:
             // WDK headers
             {"ntddk","Windows.Wdk.Ntddk"},
             {"wdm","Windows.Wdk.Wdm"},
-            {"wdm.h","Windows.Wdk.Wdm"},
-            {"fltKernel","Windows.Wdk.FltKernel"},
+            {"fltkernel","Windows.Wdk.FltKernel"},
             {"ndis","Windows.Wdk.Ndis"},
             {"storport","Windows.Wdk.Storport"},
             {"wdf","Windows.Wdk.Wdf"},
@@ -3749,8 +3808,8 @@ private:
             {"wdfhwprofile","Windows.Wdk.WdfHwProfile"},
             {"wdffileobject","Windows.Wdk.WdfFileObject"},
             {"wdfcustomsystemfactoryeventhandler","Windows.Wdk.WdfCustomSystemFactoryEventHandler"},
-            {"KMDF","Windows.Wdk.Kmdf"},
-            {"UMDF","Windows.Wdk.Umdf"},
+            {"kmdf","Windows.Wdk.Kmdf"},
+            {"umdf","Windows.Wdk.Umdf"},
         };
         // Generic -ns override wins over both the table and the fallback:
         // any header on earth — including a future SDK header the built-in
